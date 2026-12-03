@@ -77,6 +77,7 @@ def _read_google_cookies(profile_dir: Path) -> list[dict[str, Any]]:
             contextlib.closing(sqlite3.connect(":memory:")) as snapshot,
         ):
             source.backup(snapshot)
+            schema_version = snapshot.execute("PRAGMA user_version").fetchone()[0]
             rows = snapshot.execute(
                 "SELECT name, value, host, path, expiry, isSecure, isHttpOnly FROM moz_cookies"
             ).fetchall()
@@ -90,7 +91,7 @@ def _read_google_cookies(profile_dir: Path) -> list[dict[str, Any]]:
             "value": value,
             "domain": host,
             "path": path,
-            "expires": expiry,
+            "expires": expiry // 1000 if schema_version >= 16 and expiry and expiry > 0 else expiry,
             "secure": bool(is_secure),
             "httpOnly": bool(is_http_only),
         }
@@ -162,11 +163,18 @@ def extract_cookies_via_firefox(
     clear_profile: bool = False,
     profile_dir: Path | None = None,
     wait_for_close: bool = False,
+    firefox_executable: Path | None = None,
 ) -> dict[str, Any]:
     """Launch normal Firefox and capture Google cookies from its isolated profile."""
     from notebooklm_tools.core.auth import validate_cookies
 
-    firefox_path = ensure_firefox_available()
+    if firefox_executable is None:
+        firefox_path = ensure_firefox_available()
+    else:
+        executable = firefox_executable.expanduser().resolve()
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            raise AuthenticationError(message="The Firefox executable is not available.")
+        firefox_path = str(executable)
     profile_dir = profile_dir if profile_dir is not None else get_firefox_profile_dir(profile_name)
     if clear_profile and profile_dir.exists():
         shutil.rmtree(profile_dir)

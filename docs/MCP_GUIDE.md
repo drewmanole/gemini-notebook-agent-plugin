@@ -99,11 +99,16 @@ source_add(
 
 ### Recorded source operations
 
-The [local Codex plugin](CODEX_PLUGIN.md) records source additions in a local
-journal. Supply a UUID in `source_add(operation_id=...)` so that you can look
-up the receipt after a timeout or restart. Use the same UUID, notebook, and
-source parameters to get the saved receipt without sending the source again.
-For multiple sources with separate IDs, use `library_import`.
+The [local Codex plugin](CODEX_PLUGIN.md) requires an operation ID for each
+source. Supply a UUID in `source_add(operation_id=...)` for one source. For a
+list of URLs, use `source_add(urls=..., operation_ids=...)`. Give one UUID for
+each URL, in the same order. Use `library_import` for a mix of source types.
+A saved Google profile is required for all recorded operations. Outside the
+Codex plugin, operation IDs enable the same journal for `source_add`.
+
+Use the original UUID, notebook, and source parameters to get the saved
+receipt without another write. You can read the receipt with `operations_get`
+if the original file is no longer available.
 
 | Tool | Description |
 |------|-------------|
@@ -113,11 +118,19 @@ For multiple sources with separate IDs, use `library_import`.
 | `operations_list` | List recent receipts for the selected notebook and profile. |
 | `operations_reconcile` | Read the current notebook inventory and look for the recorded source ID. |
 
-An import stops at the first unconfirmed write. Its response contains the
-receipts for earlier items and marks unsent items as `not_attempted`. Reuse
-operation IDs to identify earlier items. Submit remaining items separately
-after reviewing the unconfirmed result. A source entry can exist before a
-file is ready. Check its processing status before using the source.
+An import stops when an item has no confirmed write. It returns the earlier
+receipts and marks items it did not attempt as `not_attempted`. Review the
+stopped item before you submit the remaining items separately.
+
+| Receipt | Meaning |
+|---------|---------|
+| `ok` | Google confirmed the write. Use `processing_status` or reconcile by ID to check the source. |
+| `not_sent` | A local check stopped the request before the write. |
+| `unknown` | Google can have applied the write. Keep the ID and check the receipt. |
+
+For a PDF, a registered source can exist before the upload ends. If you
+request a custom title, `title_status` reports the result of the separate
+title change. Acceptance of the PDF and the title change have separate results.
 
 ### Querying (4 tools)
 

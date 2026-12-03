@@ -2,7 +2,10 @@
 
 import json
 import os
+import sqlite3
 import sys
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,11 +13,14 @@ import httpx
 import pytest
 
 from notebooklm_tools import plugin
+from notebooklm_tools.core import codex_auth
 from notebooklm_tools.core.auth import AuthManager, load_cached_tokens
 from notebooklm_tools.core.exceptions import AuthenticationError
+from notebooklm_tools.mcp.tools import _utils
 from notebooklm_tools.mcp.tools.auth import refresh_auth, save_auth_tokens
 from notebooklm_tools.mcp.tools.profiles import profile
 from notebooklm_tools.utils.config import CODEX_PLUGIN_PROFILE_ENV, get_profile_dir, get_storage_dir
+from notebooklm_tools.utils.firefox import _read_google_cookies
 
 BOOTSTRAP = (
     '<script>var WIZ_global_data = {"oPEP7c":"automation@example.com",'
@@ -23,6 +29,15 @@ BOOTSTRAP = (
 COOKIES = [
     {"name": "SID", "value": "test-cookie", "domain": ".google.com", "path": "/", "expires": -1}
 ]
+ACCOUNT = codex_auth.VerifiedAccount(
+    "automation@example.com",
+    COOKIES,
+    "test-csrf",
+    "test-session",
+    "test-build",
+    "notebook.google.com",
+    "test-revision",
+)
 
 
 @pytest.fixture
@@ -36,6 +51,8 @@ def plugin_state(tmp_path, monkeypatch):
     monkeypatch.setenv("NLM_AUTH_STORAGE", "file")
     monkeypatch.setenv(CODEX_PLUGIN_PROFILE_ENV, "personal")
     monkeypatch.setenv("HTTPS_PROXY", "https://proxy.invalid")
+    monkeypatch.setattr(_utils, "_plugin_email", None)
+    monkeypatch.setattr(_utils, "_client", None)
     plugin._configure_environment()
     return tmp_path / ".notebooklm-codex"
 
@@ -51,7 +68,7 @@ def plugin_state(tmp_path, monkeypatch):
 )
 def test_account_proof_refuses_unknown_or_ambiguous_identity(page):
     with pytest.raises(plugin.SetupError):
-        plugin._bootstrap(page, "automation@example.com")
+        codex_auth._bootstrap(page, ACCOUNT.email)
 
 
 def test_account_proof_checks_scope_before_following_a_redirect(monkeypatch):
@@ -65,23 +82,193 @@ def test_account_proof_checks_scope_before_following_a_redirect(monkeypatch):
 
     client = httpx.Client
     monkeypatch.setattr(
-        plugin.httpx,
+        codex_auth.httpx,
         "Client",
         lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs),
     )
-    with pytest.raises(plugin.SetupError, match="did not accept"):
-        plugin._check_google_account(COOKIES, "automation@example.com")
+    with pytest.raises(plugin.SetupError, match="expired"):
+        codex_auth.check_google_account(COOKIES, ACCOUNT.email)
     assert requested == [
         "https://notebooklm.google.com/?authuser=0",
         "https://notebook.google.com/",
     ]
 
 
+def test_account_proof_uses_the_strict_cookie_scope(monkeypatch):
+    sent = []
+
+    def respond(request):
+        sent.append(request.headers.get("cookie", ""))
+        if request.url.host == "notebooklm.google.com":
+            return httpx.Response(302, headers={"Location": "https://notebook.google.com/"})
+        return httpx.Response(200, text=BOOTSTRAP)
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        codex_auth.httpx,
+        "Client",
+        lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    rows = [
+        *COOKIES,
+        {"name": "parent", "value": "test", "domain": "google.com"},
+        {"name": "initial", "value": "test", "domain": "notebooklm.google.com"},
+        {"name": "alternate", "value": "test", "domain": "notebook.google.com"},
+        {"name": "expired", "value": "test", "domain": ".google.com", "expires": 1},
+        {"name": "wrongpath", "value": "test", "domain": ".google.com", "path": "/path"},
+    ]
+
+    verified = codex_auth.check_google_account(rows, ACCOUNT.email)
+
+    assert [set(header.split("; ")) for header in sent] == [
+        {"SID=test-cookie", "initial=test"},
+        {"SID=test-cookie", "alternate=test"},
+    ]
+    assert verified.base_host == "notebook.google.com"
+
+
+@pytest.mark.parametrize("version, multiplier", [(15, 1), (16, 1000), (17, 1000)])
+def test_firefox_uses_seconds_for_saved_expiry(tmp_path, version, multiplier):
+    with closing(sqlite3.connect(tmp_path / "cookies.sqlite")) as db:
+        db.execute(f"PRAGMA user_version = {version}")
+        db.execute(
+            "CREATE TABLE moz_cookies (name, value, host, path, expiry, isSecure, isHttpOnly)"
+        )
+        db.execute(
+            "INSERT INTO moz_cookies VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("SID", "test-cookie", ".google.com", "/", 1_950_000_000 * multiplier, 1, 1),
+        )
+        db.commit()
+
+    assert _read_google_cookies(tmp_path)[0]["expires"] == 1_950_000_000
+
+
+@pytest.mark.parametrize(
+    "status, error", [(401, "Sign in"), (429, "Try again"), (503, "HTTP 503"), (None, "connection")]
+)
+def test_account_check_reports_provider_and_network_errors(monkeypatch, status, error):
+    def respond(request):
+        if status is None:
+            raise httpx.ConnectError("Internal detail", request=request)
+        return httpx.Response(status, text="Internal detail")
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        codex_auth.httpx,
+        "Client",
+        lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    with pytest.raises(plugin.SetupError, match=error) as failure:
+        codex_auth.check_google_account(COOKIES, ACCOUNT.email)
+    assert "Internal detail" not in str(failure.value)
+
+
+def test_verified_session_rotation_round_trips_through_protected_storage(
+    monkeypatch, plugin_state, fake_credential_store
+):
+    requests = []
+
+    def respond(request):
+        requests.append(request.headers.get("cookie", ""))
+        return httpx.Response(
+            200,
+            headers={"set-cookie": "SID=rotated-test; Domain=google.com; Path=/"},
+            text=BOOTSTRAP,
+        )
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        codex_auth.httpx,
+        "Client",
+        lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    plugin.mark_new_profile_protected(plugin.PROFILE)
+    manager = AuthManager(plugin.PROFILE)
+    first = manager.save_profile(
+        COOKIES,
+        email=ACCOUNT.email,
+        base_host="notebooklm.google.com",
+        browser_backend=plugin.BROWSER_BACKEND,
+        require_protected=True,
+    )
+
+    checked = codex_auth.load_verified_account(plugin.PROFILE)
+    saved = manager.load_profile(require_protected=True)
+    assert checked.revision == saved.revision != first.revision
+    assert saved.cookies[0]["value"] == "rotated-test"
+    assert "expires" not in saved.cookies[0]
+    assert codex_auth.load_verified_account(plugin.PROFILE).revision == checked.revision
+    assert requests == ["SID=test-cookie", "SID=rotated-test"]
+    assert not (plugin_state / "profiles" / plugin.PROFILE / "cookies.json").exists()
+
+    monkeypatch.setenv(CODEX_PLUGIN_PROFILE_ENV, plugin.PROFILE)
+    _utils.bind_plugin_client(checked)
+    client_before = _utils.get_client()
+    assert requests == ["SID=test-cookie", "SID=rotated-test"]
+    assert refresh_auth()["status"] == "success"
+    assert _utils.get_client() is not client_before
+    assert requests[-1] == "SID=rotated-test"
+
+
+def test_verification_keeps_credentials_saved_during_the_check(
+    monkeypatch, plugin_state, fake_credential_store
+):
+    plugin.mark_new_profile_protected(plugin.PROFILE)
+    manager = AuthManager(plugin.PROFILE)
+    manager.save_profile(
+        COOKIES,
+        email=ACCOUNT.email,
+        base_host=ACCOUNT.base_host,
+        browser_backend=plugin.BROWSER_BACKEND,
+        require_protected=True,
+    )
+
+    def respond(request):
+        manager.save_profile(COOKIES, csrf_token="newer-login", require_protected=True)
+        return httpx.Response(200, text=BOOTSTRAP)
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        codex_auth.httpx,
+        "Client",
+        lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    with pytest.raises(plugin.SetupError, match="changed during the account check"):
+        codex_auth.load_verified_account(plugin.PROFILE)
+    assert manager.load_profile(require_protected=True).csrf_token == "newer-login"
+
+
+def test_replacement_revision_requires_an_account_check(
+    monkeypatch, plugin_state, fake_credential_store
+):
+    plugin.mark_new_profile_protected(plugin.PROFILE)
+    manager = AuthManager(plugin.PROFILE)
+    first = manager.save_profile(COOKIES, email=ACCOUNT.email, require_protected=True)
+    monkeypatch.setenv(CODEX_PLUGIN_PROFILE_ENV, plugin.PROFILE)
+    _utils.bind_plugin_client(replace(ACCOUNT, revision=first.revision))
+    assert _utils.get_client()._auth_revision == first.revision
+    second = manager.save_profile(COOKIES, csrf_token="different", require_protected=True)
+    assert second.revision != first.revision
+
+    def refuse(profile_name, *, expected_email):
+        assert profile_name == plugin.PROFILE
+        assert expected_email == ACCOUNT.email
+        raise plugin.SetupError("The saved Automation profile uses a different Google account.")
+
+    monkeypatch.setattr(_utils, "load_verified_account", refuse)
+    with pytest.raises(plugin.SetupError, match="different Google account"):
+        _utils.get_client()
+    assert _utils._client is None
+    assert refresh_auth()["status"] == "error"
+
+
 def test_login_checks_identity_before_protected_save_and_removes_firefox(plugin_state, monkeypatch):
     calls = []
+    firefox_executable = plugin_state / "firefox"
 
     def extract(**kwargs):
         assert kwargs["wait_for_close"]
+        assert kwargs["firefox_executable"] == firefox_executable
         browser_dir = kwargs["profile_dir"]
         assert browser_dir.parent == plugin_state
         (browser_dir / "cookies.sqlite").write_text("test browser state")
@@ -92,7 +279,7 @@ def test_login_checks_identity_before_protected_save_and_removes_firefox(plugin_
         assert cookies == COOKIES
         assert email == "automation@example.com"
         assert not calls[0].exists()
-        return "test-csrf", "test-session", "test-build", "notebook.google.com"
+        return ACCOUNT
 
     def save(**kwargs):
         assert kwargs["require_protected"]
@@ -102,21 +289,20 @@ def test_login_checks_identity_before_protected_save_and_removes_firefox(plugin_
         assert plugin.get_storage_status("automation")["mode"] == "protected"
 
     monkeypatch.setattr(plugin, "extract_cookies_via_firefox", extract)
-    monkeypatch.setattr(plugin, "_check_google_account", bind)
+    monkeypatch.setattr(plugin, "check_google_account", bind)
     monkeypatch.setattr(plugin, "AuthManager", lambda name: SimpleNamespace(save_profile=save))
     monkeypatch.setattr(plugin, "keystore_available", lambda: True)
-    plugin._login("Automation@example.com")
+    plugin._login("Automation@example.com", firefox_executable)
     assert len(calls) == 1
 
 
 def test_serve_checks_profile_and_isolates_auth_before_start(monkeypatch, plugin_state):
     from notebooklm_tools.mcp import server
 
-    def check(cookies, email, host):
-        assert cookies == COOKIES
-        assert email == "automation@example.com"
-        assert host == "notebook.google.com"
+    def check(profile_name):
+        assert profile_name == plugin.PROFILE
         assert CODEX_PLUGIN_PROFILE_ENV not in os.environ
+        return ACCOUNT
 
     def start(**kwargs):
         assert kwargs == {"transport": "stdio", "show_banner": False}
@@ -129,20 +315,12 @@ def test_serve_checks_profile_and_isolates_auth_before_start(monkeypatch, plugin
         assert save_auth_tokens("old-cookie")["status"] == "error"
         assert refresh_auth("personal")["status"] == "error"
         assert profile("switch", "personal")["status"] == "error"
+        assert _utils._client._auth_revision == ACCOUNT.revision
+        assert _utils._client._base_host == ACCOUNT.base_host
+        assert _utils._client.csrf_token == ACCOUNT.csrf_token
 
-    protected = SimpleNamespace(
-        cookies=COOKIES,
-        email="automation@example.com",
-        base_host="notebook.google.com",
-        browser_backend=plugin.BROWSER_BACKEND,
-    )
     monkeypatch.setattr(plugin, "_protected_status", lambda: True)
-    monkeypatch.setattr(plugin, "_check_google_account", check)
-    monkeypatch.setattr(
-        plugin,
-        "AuthManager",
-        lambda name: SimpleNamespace(load_profile=lambda **kwargs: protected),
-    )
+    monkeypatch.setattr(plugin, "load_verified_account", check)
     monkeypatch.setattr(server.mcp, "run", start)
     monkeypatch.setattr(server.mcp, "instructions", server.mcp.instructions)
     plugin._serve()
@@ -182,20 +360,15 @@ async def test_protected_plugin_advertises_upstream_and_import_tools_on_stdio():
     from mcp.client.stdio import stdio_client
 
     mock_google = """
-from types import SimpleNamespace
 import sys
 from notebooklm_tools import plugin
+from notebooklm_tools.core.codex_auth import VerifiedAccount
 
 plugin._protected_status = lambda: True
-plugin.AuthManager = lambda name: SimpleNamespace(
-    load_profile=lambda **kwargs: SimpleNamespace(
-        email="automation@example.com",
-        base_host="notebook.google.com",
-        browser_backend=plugin.BROWSER_BACKEND,
-        cookies=[],
-    )
+plugin.load_verified_account = lambda *args: VerifiedAccount(
+    "automation@example.com", [], "test-csrf", "test-session", "test-build",
+    "notebook.google.com", "test-revision"
 )
-plugin._check_google_account = lambda *args: None
 sys.argv = ["notebooklm_tools.plugin", "serve"]
 raise SystemExit(plugin.main())
 """

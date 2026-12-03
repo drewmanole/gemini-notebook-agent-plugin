@@ -1,7 +1,10 @@
 """Check source write receipts, catalogue comparison, and mixed imports."""
 
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from contextlib import closing
+from functools import partial
+from threading import Barrier, Event
 from uuid import uuid4
 
 import pytest
@@ -11,7 +14,9 @@ from notebooklm_tools.services.source_journal import (
     SourceJournal,
     SourceJournalUnavailable,
     SourceScope,
+    SourceWriteNotSent,
     SourceWriteUncertain,
+    request_digest,
 )
 from notebooklm_tools.services.source_library import (
     compare_catalogue,
@@ -56,16 +61,123 @@ def test_reserved_operation_survives_process_loss(journal, scope):
     assert parameters["text"].encode() not in restarted.path.read_bytes()
 
 
+def test_migration_preserves_receipts_and_order_for_concurrent_readers(journal, scope):
+    accepted_id, unknown_id = str(uuid4()), str(uuid4())
+    request = {"text": "Legacy source"}
+    journal.path.parent.mkdir(mode=0o700)
+    journal.path.touch(mode=0o600)
+    with closing(sqlite3.connect(journal.path)) as db, db:
+        db.execute("""
+            CREATE TABLE source_operations (
+                id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                outcome TEXT NOT NULL CHECK (outcome IN ('ok', 'unknown')),
+                source_id TEXT,
+                stage TEXT NOT NULL
+            )
+        """)
+        db.executemany(
+            "INSERT INTO source_operations (rowid, id, scope, fingerprint, outcome, source_id, stage)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    2,
+                    accepted_id,
+                    scope.digest(),
+                    request_digest(request),
+                    "ok",
+                    "source-123",
+                    "complete",
+                ),
+                (7, unknown_id, scope.digest(), request_digest(request), "unknown", None, "input"),
+            ],
+        )
+
+    readers = Barrier(2)
+
+    def reopen(operation_id):
+        readers.wait(timeout=5)
+        return SourceJournal(journal.path).run(scope, operation_id, request, no_write)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        accepted, unknown = executor.map(reopen, (accepted_id, unknown_id))
+    assert accepted["outcome"] == "ok"
+    assert accepted["result"] == {"source_id": "source-123", "stage": "complete"}
+    assert unknown["outcome"] == "unknown"
+    assert unknown["result"] == {"stage": "input"}
+    assert journal.list(scope, limit=1)["next_before"] == unknown_id
+    assert journal.list(scope, before=unknown_id)["operations"] == [accepted]
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (1,)
+        assert db.execute("SELECT rowid FROM source_operations ORDER BY rowid").fetchall() == [
+            (2,),
+            (7,),
+        ]
+
+
+def test_pre_dispatch_rejection_persists_without_enabling_replay(journal, scope):
+    operation_id = str(uuid4())
+    request = {"source_type": "file"}
+
+    def reject(_checkpoint):
+        raise SourceWriteNotSent("file_changed")
+
+    result = journal.run(scope, operation_id, request, reject)
+    assert result["outcome"] == "not_sent"
+    assert result["result"] == {"stage": "pre_dispatch", "reason_code": "file_changed"}
+    restarted = SourceJournal(journal.path)
+    assert restarted.run(scope, operation_id, request, no_write) == result
+    assert restarted.list(scope, unfinished_only=True)["operations"] == []
+
+
+def test_registration_cannot_be_reported_as_not_sent(journal, scope):
+    def inconsistent_failure(checkpoint):
+        checkpoint("source-123")
+        raise SourceWriteNotSent("file_changed")
+
+    result = journal.run(scope, str(uuid4()), {"source_type": "file"}, inconsistent_failure)
+    assert result["outcome"] == "unknown"
+    assert result["result"] == {"source_id": "source-123", "stage": "registered"}
+
+
+def test_observation_preserves_acceptance_and_is_available_after_reopen(journal, scope):
+    operation_id, unknown_id = str(uuid4()), str(uuid4())
+    request = {"source_type": "text"}
+    journal.run(scope, operation_id, request, lambda _: {"source_id": "source-123"})
+    journal.run(scope, unknown_id, request, lambda _: {})
+    journal.record_observation(scope, operation_id, processing_status="ready")
+    updated = journal.record_observation(scope, operation_id, title_status="renamed")
+    assert updated["outcome"] == "ok"
+    assert updated["result"] == {
+        "source_id": "source-123",
+        "stage": "complete",
+        "processing_status": "ready",
+        "title_status": "renamed",
+    }
+    assert SourceJournal(journal.path).run(scope, operation_id, request, no_write) == updated
+    with pytest.raises(ConflictError):
+        journal.record_observation(scope, unknown_id, processing_status="ready")
+    with pytest.raises(ConflictError):
+        other = SourceScope(scope.profile, scope.account, "other-notebook")
+        journal.record_observation(other, operation_id, processing_status="failed")
+    assert journal.get(scope, operation_id) == updated
+
+
 def test_reconcile_reads_exact_source_and_keeps_the_receipt(journal, scope):
     operation_id = str(uuid4())
 
     def interrupted(checkpoint):
         checkpoint("source-a")
-        raise SourceWriteUncertain("upload_finalize")
+        raise SourceWriteUncertain("upload_finalize", reason_code="request_failed")
 
     saved = journal.run(scope, operation_id, {"source_type": "file"}, interrupted)
     assert saved["outcome"] == "unknown"
-    assert saved["result"] == {"source_id": "source-a", "stage": "upload_finalize"}
+    assert saved["result"] == {
+        "source_id": "source-a",
+        "stage": "upload_finalize",
+        "reason_code": "request_failed",
+    }
     assert journal.reconcile(scope, operation_id, lambda: [{"id": "source-b"}])["observation"] == {
         "status": "not_found",
     }
@@ -187,19 +299,24 @@ def test_import_stops_at_the_first_unknown_and_keeps_preexisting_receipts(journa
             raise SourceWriteUncertain("upload_finalize")
         return {"source_id": f"{kind}-id"}
 
-    prior = import_catalogue(journal, scope, [url], write)["items"][0]
-    result = import_catalogue(journal, scope, [text, file, url], write)["items"]
+    def run(identifier, options, parameters):
+        return journal.run(scope, identifier, parameters, partial(write, options))
+
+    prior = import_catalogue(journal, scope, [url], run)["items"][0]
+    result = import_catalogue(journal, scope, [text, file, url], run)["items"]
     assert calls == ["url", "text", "file"]
     assert [item["outcome"] for item in result] == ["ok", "unknown", "ok"]
     assert result[-1] == prior
     assert result[1]["result"] == {"source_id": "file-id", "stage": "upload_finalize"}
-    assert (
-        import_catalogue(SourceJournal(journal.path), scope, [text, file, url], no_write)["items"]
-        == result
-    )
+    restarted = SourceJournal(journal.path)
+
+    def replay(identifier, _options, parameters):
+        return restarted.run(scope, identifier, parameters, no_write)
+
+    assert import_catalogue(restarted, scope, [text, file, url], replay)["items"] == result
 
     unattempted_url = {**url, "operation_id": str(uuid4())}
-    blocked = import_catalogue(journal, scope, [file, unattempted_url], no_write)["items"]
+    blocked = import_catalogue(restarted, scope, [file, unattempted_url], replay)["items"]
     assert [item["outcome"] for item in blocked] == ["unknown", "not_attempted"]
     assert journal.get(scope, unattempted_url["operation_id"]) is None
 

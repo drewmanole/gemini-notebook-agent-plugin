@@ -191,9 +191,10 @@ class KickoffOutcomeUnknownError(NotebookLMError):
 class SourceMutationUnconfirmed(NotebookLMError):
     """Keep the stage and any known ID when a source write cannot be confirmed."""
 
-    def __init__(self, stage: str, source_id: str | None = None):
+    def __init__(self, stage: str, source_id: str | None = None, *, reason_code: str | None = None):
         self.stage = stage
         self.source_id = source_id
+        self.reason_code = reason_code
         super().__init__(
             f"The source write result is unknown at {stage}.",
             hint="Check the operation receipt and source status before retrying.",

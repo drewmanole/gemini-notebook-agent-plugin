@@ -18,7 +18,7 @@ from .errors import ConflictError, NotFoundError, ServiceError, ValidationError
 class SourceWriteUncertain(ServiceError):
     """The request can have changed the notebook."""
 
-    def __init__(self, stage: str, source_id: str | None = None):
+    def __init__(self, stage: str, source_id: str | None = None, *, reason_code: str | None = None):
         super().__init__(
             "The source write result is unknown.",
             retryable=False,
@@ -26,6 +26,19 @@ class SourceWriteUncertain(ServiceError):
         )
         self.stage = stage
         self.source_id = source_id
+        self.reason_code = reason_code
+
+
+class SourceWriteNotSent(ServiceError):
+    """A local check stopped the request before the first write."""
+
+    def __init__(self, reason_code: str):
+        super().__init__(
+            "A local check stopped the source write.",
+            retryable=False,
+            suggested_action="Correct the local input and use a new operation ID.",
+        )
+        self.reason_code = reason_code
 
 
 class SourceJournalUnavailable(ServiceError):
@@ -38,12 +51,20 @@ class SourceJournalUnavailable(ServiceError):
 class SourceReceiptResult(TypedDict):
     source_id: NotRequired[str]
     stage: NotRequired[str]
+    reason_code: NotRequired[str]
+    processing_status: NotRequired[str]
+    title_status: NotRequired[str]
+
+
+SourceOutcome = Literal[
+    "ok", "unknown", "not_sent", "not_attempted", "journal_unavailable", "conflict"
+]
 
 
 class SourceReceipt(TypedDict):
     operation_id: str
     action: Literal["source_add"]
-    outcome: Literal["ok", "unknown", "not_attempted", "journal_unavailable", "conflict"]
+    outcome: SourceOutcome
     result: NotRequired[SourceReceiptResult]
 
 
@@ -100,16 +121,25 @@ def validate_operation_id(value: str) -> str:
 
 def receipt(
     operation_id: str,
-    outcome: Literal["ok", "unknown", "not_attempted", "journal_unavailable", "conflict"],
+    outcome: SourceOutcome,
     *,
     source_id: str | None = None,
     stage: str | None = None,
+    reason_code: str | None = None,
+    processing_status: str | None = None,
+    title_status: str | None = None,
 ) -> SourceReceipt:
     result: SourceReceiptResult = {}
     if source_id:
         result["source_id"] = source_id
     if stage:
         result["stage"] = stage
+    if reason_code:
+        result["reason_code"] = reason_code
+    if processing_status:
+        result["processing_status"] = processing_status
+    if title_status:
+        result["title_status"] = title_status
     value: SourceReceipt = {
         "operation_id": operation_id,
         "action": "source_add",
@@ -120,7 +150,24 @@ def receipt(
     return value
 
 
-_SELECT = "SELECT id, scope, fingerprint, outcome, source_id, stage FROM source_operations"
+_SCHEMA_VERSION = 1
+_SELECT = (
+    "SELECT id, scope, fingerprint, outcome, source_id, stage, reason_code,"
+    " processing_status, title_status FROM source_operations"
+)
+_CREATE = """
+    CREATE TABLE source_operations (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        outcome TEXT NOT NULL CHECK (outcome IN ('ok', 'unknown', 'not_sent')),
+        source_id TEXT,
+        stage TEXT NOT NULL,
+        reason_code TEXT,
+        processing_status TEXT,
+        title_status TEXT
+    )
+"""
 
 
 class SourceJournal:
@@ -155,22 +202,41 @@ class SourceJournal:
             try:
                 connection.row_factory = sqlite3.Row
                 connection.execute("PRAGMA synchronous = FULL")
+                self._initialize_schema(connection)
                 with connection:
-                    connection.execute("""
-                        CREATE TABLE IF NOT EXISTS source_operations (
-                            id TEXT PRIMARY KEY,
-                            scope TEXT NOT NULL,
-                            fingerprint TEXT NOT NULL,
-                            outcome TEXT NOT NULL CHECK (outcome IN ('ok', 'unknown')),
-                            source_id TEXT,
-                            stage TEXT NOT NULL
-                        )
-                    """)
                     yield connection
             finally:
                 connection.close()
         except (OSError, sqlite3.Error):
             raise SourceJournalUnavailable() from None
+
+    @staticmethod
+    def _initialize_schema(connection: sqlite3.Connection) -> None:
+        if connection.execute("PRAGMA user_version").fetchone()[0] == _SCHEMA_VERSION:
+            return
+
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if version == _SCHEMA_VERSION:
+                return
+            if version != 0:
+                raise SourceJournalUnavailable()
+
+            previous = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'source_operations'"
+            ).fetchone()
+            if previous is not None:
+                connection.execute("ALTER TABLE source_operations RENAME TO source_operations_v0")
+            connection.execute(_CREATE)
+            if previous is not None:
+                connection.execute("""
+                    INSERT INTO source_operations (rowid, id, scope, fingerprint, outcome, source_id, stage)
+                    SELECT rowid, id, scope, fingerprint, outcome, source_id, stage
+                    FROM source_operations_v0
+                """)
+                connection.execute("DROP TABLE source_operations_v0")
+            connection.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
     @staticmethod
     def _private(info: os.stat_result) -> bool:
@@ -180,7 +246,15 @@ class SourceJournal:
 
     @staticmethod
     def _receipt(row: sqlite3.Row) -> SourceReceipt:
-        return receipt(row["id"], row["outcome"], source_id=row["source_id"], stage=row["stage"])
+        return receipt(
+            row["id"],
+            row["outcome"],
+            source_id=row["source_id"],
+            stage=row["stage"],
+            reason_code=row["reason_code"],
+            processing_status=row["processing_status"],
+            title_status=row["title_status"],
+        )
 
     @staticmethod
     def _same_request(row: sqlite3.Row, scope: str, fingerprint: str) -> None:
@@ -252,7 +326,8 @@ class SourceJournal:
         fingerprint = request_digest(dict(request))
         with self._database() as db:
             inserted = db.execute(
-                "INSERT INTO source_operations VALUES (?, ?, ?, 'unknown', NULL, 'reserved') ON CONFLICT(id) DO NOTHING",
+                "INSERT INTO source_operations (id, scope, fingerprint, outcome, stage)"
+                " VALUES (?, ?, ?, 'unknown', 'reserved') ON CONFLICT(id) DO NOTHING",
                 (identifier, scope_id, fingerprint),
             ).rowcount
             if not inserted:
@@ -263,8 +338,9 @@ class SourceJournal:
                 return self._receipt(previous)
 
         source_id: str | None = None
-        outcome: Literal["ok", "unknown"] = "unknown"
+        outcome: Literal["ok", "unknown", "not_sent"] = "unknown"
         stage = "dispatch"
+        reason_code = None
 
         def checkpoint(registered_id: str) -> None:
             nonlocal source_id, stage
@@ -286,6 +362,10 @@ class SourceJournal:
                 source_id, outcome, stage = returned_id, "ok", "complete"
         except SourceWriteUncertain as error:
             source_id, stage = source_id or error.source_id, error.stage
+            reason_code = error.reason_code
+        except SourceWriteNotSent as error:
+            if source_id is None:
+                outcome, stage, reason_code = "not_sent", "pre_dispatch", error.reason_code
         except (ServiceError, OSError):
             # A generic error cannot establish whether the provider committed a write.
             pass
@@ -293,12 +373,46 @@ class SourceJournal:
         try:
             with self._database() as db:
                 db.execute(
-                    "UPDATE source_operations SET outcome = ?, source_id = ?, stage = ? WHERE id = ?",
-                    (outcome, source_id, stage, identifier),
+                    "UPDATE source_operations SET outcome = ?, source_id = ?, stage = ?,"
+                    " reason_code = ? WHERE id = ?",
+                    (outcome, source_id, stage, reason_code, identifier),
                 )
         except SourceJournalUnavailable:
-            return receipt(identifier, "unknown", source_id=source_id, stage=stage)
-        return receipt(identifier, outcome, source_id=source_id, stage=stage)
+            return receipt(
+                identifier,
+                "unknown",
+                source_id=source_id,
+                stage=stage,
+                reason_code="journal_unavailable",
+            )
+        return receipt(
+            identifier, outcome, source_id=source_id, stage=stage, reason_code=reason_code
+        )
+
+    def record_observation(
+        self,
+        scope: SourceScope,
+        operation_id: str,
+        *,
+        processing_status: str | None = None,
+        title_status: str | None = None,
+    ) -> SourceReceipt:
+        """Record the status of an accepted write."""
+        identifier = validate_operation_id(operation_id)
+        scope_id = scope.digest()
+        with self._database() as db:
+            changed = db.execute(
+                "UPDATE source_operations SET processing_status = COALESCE(?, processing_status),"
+                " title_status = COALESCE(?, title_status)"
+                " WHERE id = ? AND scope = ? AND outcome = 'ok'",
+                (processing_status, title_status, identifier, scope_id),
+            ).rowcount
+            if not changed:
+                raise ConflictError("No accepted source write matches the operation ID.")
+            saved = db.execute(_SELECT + " WHERE id = ?", (identifier,)).fetchone()
+            if saved is None:
+                raise SourceJournalUnavailable()
+        return self._receipt(saved)
 
     def reconcile(
         self,

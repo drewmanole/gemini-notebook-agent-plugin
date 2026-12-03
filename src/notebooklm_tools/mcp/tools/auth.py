@@ -5,6 +5,7 @@ import time
 import urllib.parse
 from http.cookies import SimpleCookie
 
+from notebooklm_tools.services.auth import PluginSetupError
 from notebooklm_tools.services.errors import AuthenticationError, CredentialStoreError
 from notebooklm_tools.utils.config import CODEX_PLUGIN_PROFILE_ENV
 
@@ -13,6 +14,7 @@ from ._utils import (
     ResultDict,
     error_result,
     get_client,
+    get_plugin_client,
     logged_tool,
     reset_client,
 )
@@ -32,11 +34,21 @@ def refresh_auth(profile: str | None = None) -> ResultDict:
     plugin_profile = os.environ.get(CODEX_PLUGIN_PROFILE_ENV)
     if plugin_profile and profile not in (None, plugin_profile):
         return error_result("The Codex plugin uses only its Automation profile.")
-    login_hint = (
-        "Run the Codex plugin login command in a local terminal."
-        if plugin_profile
-        else "Run 'nlm login' in a local terminal."
-    )
+    if plugin_profile:
+        try:
+            get_plugin_client(plugin_profile, refresh=True)
+        except PluginSetupError as exc:
+            return error_result(exc.message)
+        except CredentialStoreError:
+            return error_result(
+                "Could not read the protected profile. Check the operating system key store."
+            )
+        except Exception:
+            return error_result(
+                "Could not verify the protected profile. Check the Automation setup."
+            )
+        return {"status": "success", "message": "The Automation account passed the account check."}
+    login_hint = "Run 'nlm login' in a local terminal."
 
     def reload_active_client() -> None:
         from notebooklm_tools.utils.config import get_config

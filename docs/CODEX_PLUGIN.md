@@ -12,7 +12,24 @@ uv --no-config run --isolated --frozen --no-dev python -I -m notebooklm_tools.pl
 
 Sign in through the separate Firefox window. Wait for Gemini Notebook to open. Quit that Firefox. The setup checks the account against Google's Notebook page and removes the temporary browser profile. The session is saved only after the account check succeeds.
 
-Protected Mode is required for this plugin. The plugin keeps the encryption key in the operating system credential store and keeps the encrypted session in `~/.notebooklm-codex`. On macOS the operating system credential store is Keychain. The plugin checks the saved account when the MCP server starts. If the session expires, repeat the terminal login and start a new Codex session.
+If Firefox is outside its default installation directory, add `--firefox`
+and the absolute path to its executable to the login command.
+
+Protected Mode is required. On macOS, Keychain stores the encryption key. The plugin stores the encrypted session in `~/.notebooklm-codex` and checks the saved account before the MCP server starts.
+
+If the session expires, repeat the terminal login. If the MCP server is running, call `refresh_auth` to load the new session. If the server did not start, restart Codex after login. The account check requires a direct connection to Google. If Google is not available, correct the connection and start the server again.
+
+## Set the source options
+
+Put files for import in `~/Documents/NotebookLM-Uploads`. Create this directory if it does not exist. To permit other local directories, set their absolute paths in `~/.notebooklm-codex/plugin.toml`. Use paths without symbolic links.
+
+```toml
+[sources]
+allowed_file_dirs = ["/absolute/path/to/selected/files"]
+url_rpc = "v1"
+```
+
+The default URL method is `v1`. Set `url_rpc` to `v2` only after you confirm that this method works for the Automation account. Restart Codex after you change the settings. Keep the original operation ID if an earlier write is unconfirmed.
 
 ## Install the plugin
 
@@ -27,4 +44,6 @@ Restart Codex and select **Gemini Notebook Automation**. Use a notebook URL or t
 
 ## Check imports
 
-The source journal uses the notebook ID and an operation ID to find a receipt. Keep the operation IDs when an import stops, and check them before starting another import. A receipt with a source ID can be checked against Google by a read. Without a source ID, an uncertain result stays uncertain. The plugin stops a batch when it cannot confirm one of the writes.
+Supply an operation ID for each source. Keep the IDs after an interruption. Use `operations_get` to read the saved receipt. Use `operations_reconcile` to read the current state of an exact source ID. An `ok` receipt confirms the write. Check `processing_status` before you use the source. If the receipt shows `not_sent`, correct the local input before you request a new operation. If it shows `unknown`, keep the original ID and check the notebook before you request another write.
+
+Before you update the plugin, stop running copies of its MCP server. The new server transfers the existing receipts when it first opens the journal. Use the updated server to access the journal after this transfer.

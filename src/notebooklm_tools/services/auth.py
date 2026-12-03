@@ -29,6 +29,14 @@ from pathlib import Path
 from typing import Any
 
 from notebooklm_tools.core import auth as _core_auth
+from notebooklm_tools.core.codex_auth import (
+    SetupError as PluginSetupError,
+)
+from notebooklm_tools.core.codex_auth import (
+    VerifiedAccount,
+    load_verified_account,
+    protected_revision,
+)
 from notebooklm_tools.services.auth_replay import (
     AuthReplayDiagnostic,
     AuthReplayProbe,
@@ -45,6 +53,8 @@ __all__ = [
     "AuthManager",  # noqa: F822 — provided lazily via PEP 562 __getattr__
     "AuthProbeResult",  # defined locally in this module
     "AuthTokens",  # noqa: F822 — provided lazily via PEP 562 __getattr__
+    "PluginSetupError",
+    "VerifiedAccount",
     "check_auth",
     "confirm_auth_via_api",
     "credentials_are_usable",
@@ -56,6 +66,8 @@ __all__ = [
     "get_cache_path",
     "get_notebook_count",
     "load_cached_tokens",
+    "load_verified_account",
+    "protected_revision",
     "save_tokens_to_cache",
     "validate_cookies",
 ]

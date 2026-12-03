@@ -15,7 +15,7 @@ def test_shim_reexports_expected_auth_symbols():
     save_tokens_to_cache, get_cache_path, validate_cookies), the two
     class symbols re-exported from core (AuthTokens, AuthManager), the
     AuthHealthChecker family owned by this module, the auth replay diagnostic
-    helpers, the mtime helper, and the singleton accessor.
+    helpers, the Codex account check, the mtime helper, and the singleton accessor.
     """
     assert sorted(services_auth.__all__) == sorted(
         [
@@ -26,6 +26,8 @@ def test_shim_reexports_expected_auth_symbols():
             "AuthReplayDiagnostic",
             "AuthReplayProbe",
             "AuthTokens",
+            "PluginSetupError",
+            "VerifiedAccount",
             "check_auth",
             "confirm_auth_via_api",
             "credentials_are_usable",
@@ -37,6 +39,8 @@ def test_shim_reexports_expected_auth_symbols():
             "get_cache_path",
             "get_notebook_count",
             "load_cached_tokens",
+            "load_verified_account",
+            "protected_revision",
             "save_tokens_to_cache",
             "validate_cookies",
         ]

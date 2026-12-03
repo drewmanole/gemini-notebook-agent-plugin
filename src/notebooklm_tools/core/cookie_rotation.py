@@ -141,10 +141,14 @@ def rotate_google_cookies(
         )
 
 
-def cookie_jar_to_list(cookie_jar: httpx.Cookies) -> list[dict[str, Any]]:
+def cookie_jar_to_list(
+    cookie_jar: httpx.Cookies, *, allowed_domains: set[str] | None = None
+) -> list[dict[str, Any]]:
     """Convert an ``httpx.Cookies`` jar into the profile cookie-list shape."""
     cookies: list[dict[str, Any]] = []
     for cookie in cookie_jar.jar:
+        if allowed_domains is not None and cookie.domain.removeprefix(".") not in allowed_domains:
+            continue
         item: dict[str, Any] = {
             "name": cookie.name,
             "value": cookie.value,
@@ -153,6 +157,15 @@ def cookie_jar_to_list(cookie_jar: httpx.Cookies) -> list[dict[str, Any]]:
         }
         if cookie.expires is not None:
             item["expires"] = cookie.expires
+        if allowed_domains is not None:
+            item["secure"] = cookie.secure
+            item["httpOnly"] = cookie.has_nonstandard_attr(
+                "HttpOnly"
+            ) or cookie.has_nonstandard_attr("httponly")
+            if cookie.domain_specified and not cookie.domain.startswith("."):
+                item["domain"] = f".{cookie.domain}"
+            elif not cookie.domain_specified:
+                item["domain"] = cookie.domain.removeprefix(".")
         cookies.append(item)
     return cookies
 

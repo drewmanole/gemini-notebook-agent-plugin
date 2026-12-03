@@ -474,6 +474,7 @@ class BaseClient:
         auth_revision: str | None = None,
         is_env_auth: bool | None = None,
         rpc_transport: str | None = None,
+        expected_account: str | None = None,
     ):
         """
         Initialize the base client.
@@ -503,6 +504,7 @@ class BaseClient:
         self._profile_name = profile_name
         self._auth_revision = auth_revision
         self._rpc_transport = rpc_transport
+        self._expected_account = expected_account
         if is_env_auth is None:
             self._is_env_auth = bool(os.environ.get("NOTEBOOKLM_COOKIES") and profile_name is None)
         else:
@@ -647,6 +649,15 @@ class BaseClient:
         simple_cookies = flatten_cookies(self.cookies)
         return "; ".join(f"{k}={v}" for k, v in simple_cookies.items())
 
+    def _http_cookie_options(self, *, asynchronous: bool = False) -> dict[str, Any]:
+        """Apply the protected account cookie rules to HTTP clients."""
+        if not getattr(self, "_expected_account", None):
+            return {"cookies": self._get_httpx_cookies()}
+
+        from .codex_auth import cookie_client_options, make_cookie_jar
+
+        return cookie_client_options(make_cookie_jar(self.cookies), asynchronous=asynchronous)
+
     # =========================================================================
     # HTTP Client Management
     # =========================================================================
@@ -659,11 +670,8 @@ class BaseClient:
             # Double-checked locking: re-check inside lock
             if self._client is not None:
                 return self._client
-            # Use cookies object directly
-            cookies = self._get_httpx_cookies()
-
             client = httpx.Client(
-                cookies=cookies,
+                **self._http_cookie_options(),
                 headers={
                     "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
                     "Origin": self._get_base_url(),
@@ -683,10 +691,8 @@ class BaseClient:
 
     def _get_async_client(self) -> httpx.AsyncClient:
         """Get an async client for streaming operations."""
-        cookies = self._get_httpx_cookies()
-
         client = httpx.AsyncClient(
-            cookies=cookies,
+            **self._http_cookie_options(asynchronous=True),
             headers={
                 "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
                 "Origin": self._get_base_url(),
@@ -1270,6 +1276,20 @@ class BaseClient:
         Raises:
             ValueError: If cookies are expired (redirected to login) or tokens not found
         """
+        if account := getattr(self, "_expected_account", None):
+            from .codex_auth import load_verified_account
+
+            result = load_verified_account(self._profile_name, expected_email=account)
+            with self._state_lock:
+                self.cookies = result.cookies
+                self._auth_revision = result.revision
+                self.csrf_token = result.csrf_token
+                self._session_id = result.session_id
+                self._bl = result.build_label
+                self._base_host = result.base_host
+                self._client = None
+            return
+
         # Use httpx.Cookies for proper domain filtering
         cookies = self._get_httpx_cookies()
 
@@ -1448,7 +1468,7 @@ class BaseClient:
 
         Returns True if new valid tokens were obtained, False otherwise.
         """
-        if self._is_env_auth:
+        if self._is_env_auth or getattr(self, "_expected_account", None):
             return False
 
         from .auth import load_cached_tokens

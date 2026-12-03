@@ -10,9 +10,17 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, ParamSpec, TypeAlias, TypeVar, cast
 
-from notebooklm_tools.services.auth import extract_cookies_from_chrome_export, load_cached_tokens
+from notebooklm_tools.services.auth import (
+    PluginSetupError,
+    VerifiedAccount,
+    extract_cookies_from_chrome_export,
+    load_cached_tokens,
+    load_verified_account,
+    protected_revision,
+)
 from notebooklm_tools.services.client import NotebookLMClient
 from notebooklm_tools.services.errors import ServiceError
+from notebooklm_tools.utils.config import CODEX_PLUGIN_PROFILE_ENV
 
 # MCP request/response logger
 mcp_logger = logging.getLogger("notebooklm_tools.mcp")
@@ -114,6 +122,7 @@ def service_error_result(error: ServiceError, *, status: str = "error") -> Resul
 # Global state
 _client: NotebookLMClient | None = None
 _client_lock = threading.Lock()
+_plugin_email: str | None = None
 _query_timeout: float = float(os.environ.get("NOTEBOOKLM_QUERY_TIMEOUT", "120.0"))
 _mcp_probe_event = threading.Event()
 _mcp_probe_available = False
@@ -272,6 +281,55 @@ def set_query_timeout(timeout: float) -> None:
     _query_timeout = timeout
 
 
+def _new_plugin_client(profile_name: str, account: VerifiedAccount) -> NotebookLMClient:
+    return NotebookLMClient(
+        cookies=account.cookies,
+        csrf_token=account.csrf_token,
+        session_id=account.session_id,
+        build_label=account.build_label,
+        base_host=account.base_host,
+        profile_name=profile_name,
+        auth_revision=account.revision,
+        expected_account=account.email,
+        is_env_auth=False,
+        rpc_transport="http",
+    )
+
+
+def bind_plugin_client(account: VerifiedAccount) -> None:
+    """Bind the account checked before the plugin starts."""
+    global _client, _plugin_email
+    profile_name = os.environ[CODEX_PLUGIN_PROFILE_ENV]
+    with _client_lock:
+        _plugin_email = account.email
+        _client = _new_plugin_client(profile_name, account)
+
+
+def get_plugin_client(profile_name: str, *, refresh: bool = False) -> NotebookLMClient:
+    """Check the exact protected revision before using a replacement session."""
+    global _client
+    with _client_lock:
+        email = _plugin_email
+        if email is None:
+            raise PluginSetupError(
+                "The plugin has no verified Automation account. Restart the MCP server."
+            )
+        revision = protected_revision(profile_name)
+        if not refresh and _client is not None and revision and _client._auth_revision == revision:
+            return _client
+        _client = None
+
+    account = load_verified_account(profile_name, expected_email=email)
+    with _client_lock:
+        if not account.revision or protected_revision(profile_name) != account.revision:
+            raise PluginSetupError(
+                "The Automation profile changed during the account check. Try again."
+            )
+        if _client is None or _client._auth_revision != account.revision:
+            _client = _new_plugin_client(profile_name, account)
+        return _client
+
+
 def get_client() -> NotebookLMClient:
     """Get or create the API client (thread-safe).
 
@@ -280,6 +338,8 @@ def get_client() -> NotebookLMClient:
     MCP operations while keeping the hot path sub-millisecond.
     """
     global _client
+    if plugin_profile := os.environ.get(CODEX_PLUGIN_PROFILE_ENV):
+        return get_plugin_client(plugin_profile)
 
     cookie_header = os.environ.get("NOTEBOOKLM_COOKIES", "")
     if cookie_header:

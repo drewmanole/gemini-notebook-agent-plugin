@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The Codex plugin uses a protected Automation profile and includes skills for sources, research, and Studio.
+- The source journal saves receipts across restarts. The MCP can compare a catalogue and import PDF, text, and URL sources with separate operation IDs.
+- The Codex plugin checks local upload directories and lets the operator select the URL method before the write.
+
+### Fixed
+
+- The Codex plugin accepts session cookies after a session update. It verifies the saved account before it uses new session data.
+- Source receipts distinguish local input errors, unconfirmed writes, and confirmed writes. A confirmed write stays confirmed if processing fails.
+- A URL list uses one operation ID for each URL. Repeating the list with the same IDs returns its saved receipts.
+
 ## [0.16.10] - 2026-11-30
 
 ### Fixed

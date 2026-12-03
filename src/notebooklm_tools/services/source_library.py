@@ -2,13 +2,14 @@
 
 import hashlib
 import os
-import stat
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from functools import partial
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 from urllib.parse import urlsplit, urlunsplit
 
+from ..core.constants import SUPPORTED_FILE_EXTENSIONS
+from ..core.exceptions import FileValidationError
+from ..core.sources import open_source_file
 from .errors import ConflictError, ValidationError
 from .source_journal import (
     SourceJournal,
@@ -128,37 +129,44 @@ def compare_catalogue(
     return {"matches": matches}
 
 
-def _file_fingerprint(file_path: str, *, pdf_only: bool) -> tuple[str, int]:
+def _file_fingerprint(
+    path: Path, *, pdf_only: bool, allowed_file_roots: tuple[Path, ...] | None
+) -> tuple[str, int]:
     from .sources import _validate_file_path_allowlist
 
-    _validate_file_path_allowlist(file_path)
-    path = Path(file_path).expanduser()
-    if pdf_only and path.suffix.lower() != ".pdf":
+    if allowed_file_roots is None:
+        _validate_file_path_allowlist(str(path))
+    extension = path.suffix.lower()
+    if pdf_only and extension != ".pdf":
         raise ValidationError("Select a PDF file for catalogue import.")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if extension not in SUPPORTED_FILE_EXTENSIONS:
+        raise ValidationError("Select a file type that Notebook supports.")
     try:
-        if path.is_symlink():
-            raise ValidationError("Select a regular file for upload.")
-        with os.fdopen(os.open(path, flags), "rb") as contents:
-            info = os.fstat(contents.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise ValidationError("Select a regular file for upload.")
+        with open_source_file(path, allowed_file_roots) as contents:
+            size = os.fstat(contents.fileno()).st_size
+            if size == 0:
+                raise ValidationError("Select a file that contains data.")
             if pdf_only:
-                if not 0 < info.st_size <= _MAX_PDF_BYTES or b"%PDF-" not in contents.read(1024):
+                if size > _MAX_PDF_BYTES or b"%PDF-" not in contents.read(1024):
                     raise ValidationError("Select a PDF file of up to 32 MiB.")
                 contents.seek(0)
             digest = hashlib.file_digest(contents, "sha256").hexdigest()
-            return digest, info.st_size
+            return digest, size
+    except FileValidationError as error:
+        raise ValidationError(error.message) from None
     except (OSError, ValueError):
         raise ValidationError("Cannot read the selected file for upload.") from None
 
 
 def prepare_source(
-    item: Mapping[str, object], *, pdf_only: bool = False
-) -> tuple[dict[str, object], dict[str, object]]:
+    item: Mapping[str, object],
+    *,
+    pdf_only: bool = False,
+    allowed_file_roots: tuple[Path, ...] | None = None,
+) -> tuple[dict[str, Any], dict[str, object]]:
     """Validate the writable source parameters and prepare their journal input."""
     kind = _required_text(item, "source_type")
-    options: dict[str, object] = {"source_type": kind}
+    options: dict[str, Any] = {"source_type": kind}
     if item.get("title") is not None:
         options["title"] = _required_text(item, "title")
     if kind == "text":
@@ -166,9 +174,16 @@ def prepare_source(
     elif kind == "url":
         options["url"] = _url(_required_text(item, "url"))
     elif kind == "file":
-        path = str(Path(_required_text(item, "file_path")).expanduser())
-        digest, size = _file_fingerprint(path, pdf_only=pdf_only)
-        options.update(file_path=str(Path(path).resolve()), expected_sha256=digest)
+        try:
+            path = Path(_required_text(item, "file_path")).expanduser()
+        except RuntimeError:
+            raise ValidationError("Enter the path to the selected file.") from None
+        digest, size = _file_fingerprint(
+            path, pdf_only=pdf_only, allowed_file_roots=allowed_file_roots
+        )
+        # Guarded paths have no symbolic links. Do not follow a link added after the read.
+        path = Path(os.path.abspath(path)) if allowed_file_roots is not None else path.resolve()
+        options.update(file_path=str(path), expected_sha256=digest)
         return options, {**options, "file_size": size}
     elif not pdf_only and kind == "drive":
         options["document_id"] = _required_text(item, "document_id")
@@ -187,7 +202,10 @@ def import_catalogue(
     journal: SourceJournal,
     scope: SourceScope,
     items: Sequence[Mapping[str, object]],
-    send: Callable[[Mapping[str, object], Callable[[str], None]], Mapping[str, object]],
+    run: Callable[[str, dict[str, Any], dict[str, object]], SourceReceipt],
+    *,
+    pdf_only: bool = True,
+    allowed_file_roots: tuple[Path, ...] | None = None,
 ) -> CatalogueImport:
     """Validate all selections, then stop writing at the first unconfirmed result."""
     if not 1 <= len(items) <= _MAX_BATCH_ITEMS:
@@ -200,7 +218,9 @@ def import_catalogue(
         if identifier in identifiers:
             raise ValidationError("Use a different operation ID for each item.")
         identifiers.add(identifier)
-        options, parameters = prepare_source(item, pdf_only=True)
+        options, parameters = prepare_source(
+            item, pdf_only=pdf_only, allowed_file_roots=allowed_file_roots
+        )
         if isinstance(size := parameters.get("file_size"), int):
             total_pdf_bytes += size
         if total_pdf_bytes > _MAX_BATCH_PDF_BYTES:
@@ -217,7 +237,7 @@ def import_catalogue(
                     identifier, "not_attempted"
                 )
             else:
-                outcome = journal.run(scope, identifier, parameters, partial(send, options))
+                outcome = run(identifier, options, parameters)
         except ConflictError:
             outcome = receipt(identifier, "conflict")
         except SourceJournalUnavailable:
