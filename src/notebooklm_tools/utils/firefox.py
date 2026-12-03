@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import subprocess
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -63,8 +64,23 @@ def _is_google_cookie_host(host: str) -> bool:
     return normalized == "google.com" or normalized.endswith(".google.com")
 
 
-def _read_google_cookies(profile_dir: Path) -> list[dict[str, Any]]:
+def read_google_cookies(
+    profile_dir: Path, *, deadline: float | None = None
+) -> list[dict[str, Any]]:
     """Snapshot Firefox's cookie store so it can be read while Firefox is open."""
+
+    def check_deadline() -> float:
+        if deadline is None:
+            return 5.0
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("The Firefox profile read timed out.")
+        return remaining
+
+    def check_backup(_status: int, _remaining: int, _total: int) -> None:
+        check_deadline()
+
+    check_deadline()
     cookie_db = profile_dir / "cookies.sqlite"
     if not cookie_db.exists():
         return []
@@ -72,16 +88,28 @@ def _read_google_cookies(profile_dir: Path) -> list[dict[str, Any]]:
     try:
         with (
             contextlib.closing(
-                sqlite3.connect(f"{cookie_db.as_uri()}?mode=ro", uri=True)
+                sqlite3.connect(
+                    f"{cookie_db.as_uri()}?mode=ro",
+                    uri=True,
+                    timeout=min(5.0, check_deadline()),
+                )
             ) as source,
             contextlib.closing(sqlite3.connect(":memory:")) as snapshot,
         ):
-            source.backup(snapshot)
+            if deadline is None:
+                source.backup(snapshot)
+            else:
+                source.backup(
+                    snapshot, pages=64, progress=check_backup, sleep=min(0.05, check_deadline())
+                )
+                snapshot.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
             schema_version = snapshot.execute("PRAGMA user_version").fetchone()[0]
             rows = snapshot.execute(
                 "SELECT name, value, host, path, expiry, isSecure, isHttpOnly FROM moz_cookies"
             ).fetchall()
+            check_deadline()
     except sqlite3.Error as exc:
+        check_deadline()
         _logger.debug("Could not read Firefox cookies: %s", exc)
         return []
 
@@ -98,6 +126,18 @@ def _read_google_cookies(profile_dir: Path) -> list[dict[str, Any]]:
         for name, value, host, path, expiry, is_secure, is_http_only in rows
         if isinstance(host, str) and _is_google_cookie_host(host)
     ]
+
+
+_read_google_cookies = read_google_cookies
+
+
+def _resolve_firefox_executable(firefox_executable: Path | None) -> str:
+    if firefox_executable is None:
+        return ensure_firefox_available()
+    executable = firefox_executable.expanduser().resolve()
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        raise AuthenticationError(message="The Firefox executable is not available.")
+    return str(executable)
 
 
 def _launch_firefox(firefox_path: str, profile_dir: Path) -> subprocess.Popen[bytes]:
@@ -128,6 +168,23 @@ def _terminate_process(process: subprocess.Popen[bytes]) -> None:
     with contextlib.suppress(Exception):
         process.kill()
         process.wait(timeout=5)
+
+
+@contextlib.contextmanager
+def open_firefox_profile(
+    profile_dir: Path, firefox_executable: Path | None = None
+) -> Iterator[subprocess.Popen[bytes]]:
+    """Open the selected profile and stop only the process that this call starts."""
+    process = _launch_firefox(_resolve_firefox_executable(firefox_executable), profile_dir)
+    try:
+        yield process
+    finally:
+        if process.poll() is None:
+            _terminate_process(process)
+            if process.poll() is None:
+                raise AuthenticationError(
+                    message="Could not stop the Firefox process for this login."
+                )
 
 
 def _wait_for_google_cookies(profile_dir: Path, timeout: int) -> list[dict[str, Any]]:
@@ -168,13 +225,7 @@ def extract_cookies_via_firefox(
     """Launch normal Firefox and capture Google cookies from its isolated profile."""
     from notebooklm_tools.core.auth import validate_cookies
 
-    if firefox_executable is None:
-        firefox_path = ensure_firefox_available()
-    else:
-        executable = firefox_executable.expanduser().resolve()
-        if not executable.is_file() or not os.access(executable, os.X_OK):
-            raise AuthenticationError(message="The Firefox executable is not available.")
-        firefox_path = str(executable)
+    firefox_path = _resolve_firefox_executable(firefox_executable)
     profile_dir = profile_dir if profile_dir is not None else get_firefox_profile_dir(profile_name)
     if clear_profile and profile_dir.exists():
         shutil.rmtree(profile_dir)

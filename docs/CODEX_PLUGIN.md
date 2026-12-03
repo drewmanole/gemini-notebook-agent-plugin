@@ -10,7 +10,11 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and [Firef
 uv --no-config run --isolated --frozen --no-dev python -I -m notebooklm_tools.plugin login --account YOUR_AUTOMATION_EMAIL
 ```
 
-Sign in through the separate Firefox window. Wait for Gemini Notebook to open. Quit that Firefox. The setup checks the account against Google's Notebook page and removes the temporary browser profile. The session is saved only after the account check succeeds.
+Sign in through the separate Firefox window. Keep that Firefox open while the
+setup checks the account against Google's Notebook page. After Google confirms
+the Automation account, the setup closes that Firefox and removes its
+temporary profile. Wait for the terminal to confirm that it saved the session.
+The setup waits up to 10 minutes for sign-in.
 
 If Firefox is outside its default installation directory, add `--firefox`
 and the absolute path to its executable to the login command.

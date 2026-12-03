@@ -655,3 +655,104 @@ def test_terminate_firefox_process_reaps_after_kill():
     proc.terminate.assert_called_once()
     proc.kill.assert_called_once()
     assert proc.wait.call_count == 2
+
+
+def test_firefox_cookie_backup_stops_at_deadline(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import pytest
+
+    from notebooklm_tools.utils import firefox
+
+    (tmp_path / "cookies.sqlite").touch()
+    source, snapshot = Mock(), Mock()
+    clock = SimpleNamespace(now=1.0)
+    monkeypatch.setattr(firefox, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    connect = Mock(side_effect=[source, snapshot])
+    monkeypatch.setattr(firefox.sqlite3, "connect", connect)
+
+    def locked_backup(_snapshot, *, pages, progress, sleep):
+        assert pages > 0
+        assert 0 < sleep <= 0.05
+        clock.now = 1.25
+        progress(firefox.sqlite3.SQLITE_BUSY, 0, 0)
+
+    source.backup.side_effect = locked_backup
+    with pytest.raises(TimeoutError, match="profile read timed out"):
+        firefox.read_google_cookies(tmp_path, deadline=1.25)
+
+    assert connect.call_args_list[0].kwargs["timeout"] == 0.25
+    source.close.assert_called_once()
+    snapshot.close.assert_called_once()
+    snapshot.execute.assert_not_called()
+
+
+def test_open_firefox_profile_closes_owned_process_on_error(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    import pytest
+
+    from notebooklm_tools.utils import firefox
+
+    process = Mock()
+    process.poll.side_effect = [None, 0]
+    launch = Mock(return_value=process)
+    terminate = Mock()
+    executable = tmp_path / "firefox"
+    profile = tmp_path / "profile"
+    resolve = Mock(return_value=str(executable))
+    monkeypatch.setattr(firefox, "_resolve_firefox_executable", resolve)
+    monkeypatch.setattr(firefox, "_launch_firefox", launch)
+    monkeypatch.setattr(firefox, "_terminate_process", terminate)
+
+    with (
+        pytest.raises(RuntimeError, match="Account check failed"),
+        firefox.open_firefox_profile(profile, executable) as running,
+    ):
+        assert running is process
+        terminate.assert_not_called()
+        raise RuntimeError("Account check failed")
+
+    resolve.assert_called_once_with(executable)
+    launch.assert_called_once_with(str(executable), profile)
+    terminate.assert_called_once_with(process)
+
+
+def test_open_firefox_profile_does_not_terminate_exited_process(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from notebooklm_tools.utils import firefox
+
+    process = Mock()
+    process.poll.return_value = 0
+    terminate = Mock()
+    monkeypatch.setattr(firefox, "ensure_firefox_available", lambda: "/usr/bin/firefox")
+    monkeypatch.setattr(firefox, "_launch_firefox", Mock(return_value=process))
+    monkeypatch.setattr(firefox, "_terminate_process", terminate)
+
+    with firefox.open_firefox_profile(tmp_path) as running:
+        assert running is process
+
+    terminate.assert_not_called()
+
+
+def test_open_firefox_profile_reports_cleanup_failure(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    import pytest
+
+    from notebooklm_tools.core.exceptions import AuthenticationError
+    from notebooklm_tools.utils import firefox
+
+    process = Mock()
+    process.poll.return_value = None
+    monkeypatch.setattr(firefox, "ensure_firefox_available", lambda: "/usr/bin/firefox")
+    monkeypatch.setattr(firefox, "_launch_firefox", Mock(return_value=process))
+    monkeypatch.setattr(firefox, "_terminate_process", Mock())
+
+    with (
+        pytest.raises(AuthenticationError, match="Could not stop the Firefox process"),
+        firefox.open_firefox_profile(tmp_path),
+    ):
+        pass

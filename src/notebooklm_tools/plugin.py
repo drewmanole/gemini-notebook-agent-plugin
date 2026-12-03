@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
+import subprocess
 import sys
+import time
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -12,15 +17,27 @@ import httpx
 
 from notebooklm_tools.core.codex_auth import (
     BROWSER_BACKEND,
+    COOKIE_DOMAINS,
+    HOSTS,
     PROFILE,
+    AccountCheckUnavailable,
     SetupError,
+    SignInRequired,
+    VerifiedAccount,
     account_email,
     check_google_account,
+    has_session_candidate,
     load_verified_account,
+)
+from notebooklm_tools.core.credential_store import (
+    CredentialStoreError,
+    StaleRevisionError,
+    get_profile_lock,
 )
 from notebooklm_tools.core.exceptions import AuthenticationError
 from notebooklm_tools.services.auth import AuthManager
 from notebooklm_tools.services.auth_storage import (
+    discard_unsaved_profile,
     get_storage_status,
     keystore_available,
     mark_new_profile_protected,
@@ -30,11 +47,14 @@ from notebooklm_tools.utils.config import (
     get_storage_dir,
     set_session_profile,
 )
-from notebooklm_tools.utils.firefox import extract_cookies_via_firefox
+from notebooklm_tools.utils.firefox import open_firefox_profile, read_google_cookies
 
 LOGIN_COMMAND = (
     "uv --no-config run --isolated --frozen --no-dev python -I -m notebooklm_tools.plugin login"
 )
+_LOGIN_TIMEOUT = 600
+_PROBE_INTERVAL = 5
+_NETWORK_RETRY_DELAY = 10
 
 
 def _configure_environment() -> None:
@@ -92,44 +112,141 @@ def _protected_status(*, setup: bool = False) -> bool:
     return complete
 
 
+def _cookie_fingerprint(rows: list[dict]) -> bytes:
+    """Identify the current Notebook cookie snapshot in memory."""
+    serialized = sorted(
+        json.dumps(row, sort_keys=True, separators=(",", ":"))
+        for row in rows
+        if row["domain"].removeprefix(".") in COOKIE_DOMAINS
+    )
+    return hashlib.sha256(json.dumps(serialized).encode()).digest()
+
+
+def _wait_for_verified_session(
+    process: subprocess.Popen[bytes],
+    profile_dir: Path,
+    expected_email: str,
+    *,
+    deadline: float,
+) -> VerifiedAccount:
+    """Check the session while Firefox has the temporary profile open."""
+    last_checked = None
+    next_probe = time.monotonic()
+    network_retry = False
+    while (now := time.monotonic()) < deadline:
+        exit_code = process.poll()
+        if exit_code not in (None, 0):
+            raise SetupError(f"Firefox stopped during sign-in (exit code {exit_code}).")
+        try:
+            rows = read_google_cookies(profile_dir, deadline=min(now + 2, deadline))
+        except TimeoutError:
+            rows = []
+        host = next((host for host in HOSTS if has_session_candidate(rows, host)), None)
+        if host is not None:
+            fingerprint = _cookie_fingerprint(rows)
+            if fingerprint != last_checked or network_retry:
+                now = time.monotonic()
+                if exit_code == 0 and now < next_probe < deadline:
+                    time.sleep(next_probe - now)
+                    now = time.monotonic()
+                if next_probe <= now < deadline:
+                    if last_checked is None:
+                        print("Checking the Automation session with Google.", flush=True)
+                    last_checked = fingerprint
+                    next_probe = now + _PROBE_INTERVAL
+                    try:
+                        return check_google_account(rows, expected_email, host, deadline=deadline)
+                    except SignInRequired:
+                        network_retry = False
+                    except AccountCheckUnavailable:
+                        if network_retry or exit_code == 0:
+                            raise
+                        network_retry = True
+                        next_probe = time.monotonic() + _NETWORK_RETRY_DELAY
+                        print("The account check failed. Trying again in 10 seconds.", flush=True)
+        if exit_code == 0:
+            raise SetupError("Firefox closed before Google confirmed the Automation account.")
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(1, remaining))
+    if last_checked is None:
+        raise SetupError("Firefox sign-in timed out before a session was available.")
+    raise SetupError(
+        "Sign-in timed out while waiting for Google to confirm the Automation account."
+    )
+
+
+def _save_verified_session(
+    manager: AuthManager, verified: VerifiedAccount, *, replacing: bool, revision: str | None
+) -> None:
+    """Save the verified session without replacing a concurrent sign-in."""
+    try:
+        with get_profile_lock(PROFILE):
+            if _protected_status(setup=True) != replacing:
+                raise SetupError("The Automation profile changed during sign-in. Run login again.")
+            marked = not replacing and not get_storage_status(PROFILE)["has_marker"]
+            try:
+                if marked:
+                    mark_new_profile_protected(PROFILE)
+                manager.save_profile(
+                    cookies=verified.cookies,
+                    csrf_token=verified.csrf_token,
+                    session_id=verified.session_id,
+                    email=verified.email,
+                    build_label=verified.build_label,
+                    base_host=verified.base_host,
+                    browser_backend=BROWSER_BACKEND,
+                    expected_revision=revision,
+                    require_protected=True,
+                )
+            except BaseException:
+                if marked:
+                    with suppress(OSError):
+                        discard_unsaved_profile(PROFILE)
+                raise
+    except StaleRevisionError:
+        raise SetupError(
+            "The Automation profile changed during sign-in. Run login again."
+        ) from None
+    except (CredentialStoreError, OSError):
+        raise SetupError("Could not save the protected Automation session.") from None
+
+
 def _login(expected_email: str, firefox_executable: Path | None = None) -> None:
     expected_email = account_email(expected_email)
-    complete = _protected_status(setup=True)
     manager = AuthManager(PROFILE)
-    revision = None
-    if complete:
-        current = manager.load_profile(require_protected=True)
-        if account_email(current.email) != expected_email:
-            raise SetupError("The protected profile is configured for a different Google account.")
-        revision = current.revision
+    with get_profile_lock(PROFILE):
+        complete = _protected_status(setup=True)
+        revision = None
+        if complete:
+            current = manager.load_profile(require_protected=True)
+            if account_email(current.email) != expected_email:
+                raise SetupError(
+                    "The protected profile is configured for a different Google account."
+                )
+            revision = current.revision
+            if not revision:
+                raise SetupError("Could not read the revision of the protected Automation profile.")
     if not keystore_available():
         raise SetupError("Unlock the operating system credential store and try again.")
 
-    print(
-        "Sign in to the Automation account in the separate Firefox window. Quit that Firefox when Notebook opens."
-    )
-    with TemporaryDirectory(prefix="notebooklm-firefox-", dir=get_storage_dir()) as temp:
-        options = {"firefox_executable": firefox_executable} if firefox_executable else {}
-        try:
-            data = extract_cookies_via_firefox(
-                profile_dir=Path(temp), wait_for_close=True, **options
-            )
-        except AuthenticationError as exc:
-            raise SetupError(exc.message) from None
-    verified = check_google_account(data["cookies"], expected_email)
-    if not complete:
-        mark_new_profile_protected(PROFILE)
-    manager.save_profile(
-        cookies=verified.cookies,
-        csrf_token=verified.csrf_token,
-        session_id=verified.session_id,
-        email=expected_email,
-        build_label=verified.build_label,
-        base_host=verified.base_host,
-        browser_backend=BROWSER_BACKEND,
-        expected_revision=revision,
-        require_protected=True,
-    )
+    try:
+        with TemporaryDirectory(prefix="notebooklm-firefox-", dir=get_storage_dir()) as temp:
+            profile_dir = Path(temp)
+            with open_firefox_profile(profile_dir, firefox_executable) as process:
+                print(
+                    "Sign in to Automation in the separate Firefox window. Keep Firefox open.",
+                    flush=True,
+                )
+                verified = _wait_for_verified_session(
+                    process, profile_dir, expected_email, deadline=time.monotonic() + _LOGIN_TIMEOUT
+                )
+                print("Google confirmed the Automation account. Saving the session.", flush=True)
+    except SetupError:
+        raise
+    except AuthenticationError as exc:
+        raise SetupError(exc.message) from None
+    _save_verified_session(manager, verified, replacing=complete, revision=revision)
     print("The Automation account is saved in Protected Mode.")
 
 
@@ -172,6 +289,9 @@ def main() -> int:
     except SetupError as exc:
         print(exc, file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("Sign-in stopped.", file=sys.stderr)
+        return 130
     except (OSError, ValueError, httpx.HTTPError) as exc:
         print(f"Gemini Notebook setup failed ({type(exc).__name__}).", file=sys.stderr)
         return 1

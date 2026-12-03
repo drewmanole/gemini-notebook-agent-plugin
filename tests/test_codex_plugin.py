@@ -4,7 +4,7 @@ import json
 import os
 import sqlite3
 import sys
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -265,35 +265,233 @@ def test_replacement_revision_requires_an_account_check(
 def test_login_checks_identity_before_protected_save_and_removes_firefox(plugin_state, monkeypatch):
     calls = []
     firefox_executable = plugin_state / "firefox"
+    process = SimpleNamespace(poll=lambda: None)
+    closed = False
 
-    def extract(**kwargs):
-        assert kwargs["wait_for_close"]
-        assert kwargs["firefox_executable"] == firefox_executable
-        browser_dir = kwargs["profile_dir"]
+    @contextmanager
+    def launch(browser_dir, executable):
+        nonlocal closed
+        assert executable == firefox_executable
         assert browser_dir.parent == plugin_state
-        (browser_dir / "cookies.sqlite").write_text("test browser state")
         calls.append(browser_dir)
-        return {"cookies": COOKIES}
+        try:
+            yield process
+        finally:
+            closed = True
 
-    def bind(cookies, email):
+    def bind(cookies, email, host, *, deadline):
         assert cookies == COOKIES
         assert email == "automation@example.com"
-        assert not calls[0].exists()
+        assert host == "notebooklm.google.com"
+        assert deadline > plugin.time.monotonic()
+        assert calls[0].exists()
+        assert not closed
         return ACCOUNT
 
     def save(**kwargs):
+        assert closed
+        assert not calls[0].exists()
         assert kwargs["require_protected"]
         assert kwargs["email"] == "automation@example.com"
         assert kwargs["cookies"] == COOKIES
         assert kwargs["base_host"] == "notebook.google.com"
         assert plugin.get_storage_status("automation")["mode"] == "protected"
 
-    monkeypatch.setattr(plugin, "extract_cookies_via_firefox", extract)
+    monkeypatch.setattr(plugin, "open_firefox_profile", launch)
+    monkeypatch.setattr(plugin, "read_google_cookies", lambda *args, **kwargs: COOKIES)
     monkeypatch.setattr(plugin, "check_google_account", bind)
     monkeypatch.setattr(plugin, "AuthManager", lambda name: SimpleNamespace(save_profile=save))
     monkeypatch.setattr(plugin, "keystore_available", lambda: True)
     plugin._login("Automation@example.com", firefox_executable)
     assert len(calls) == 1
+
+
+@pytest.fixture
+def login_clock(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+
+    def sleep(seconds):
+        clock.now += seconds
+
+    monkeypatch.setattr(plugin, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
+    return clock
+
+
+def test_login_checks_only_changed_cookies_and_limits_requests(monkeypatch, login_clock, tmp_path):
+    requests = []
+
+    def snapshot(*args, **kwargs):
+        if login_clock.now < 2:
+            return []
+        if login_clock.now < 3:
+            return COOKIES
+        return [{**COOKIES[0], "value": "new-test-cookie"}]
+
+    def check(rows, email, host, *, deadline):
+        requests.append((login_clock.now, email, deadline))
+        if rows == COOKIES:
+            raise codex_auth.SignInRequired("Sign in to Automation.")
+        return ACCOUNT
+
+    monkeypatch.setattr(plugin, "read_google_cookies", snapshot)
+    monkeypatch.setattr(plugin, "check_google_account", check)
+    process = SimpleNamespace(poll=lambda: None)
+    assert (
+        plugin._wait_for_verified_session(process, tmp_path, ACCOUNT.email, deadline=20) == ACCOUNT
+    )
+    assert requests == [(2.0, ACCOUNT.email, 20), (7.0, ACCOUNT.email, 20)]
+
+
+def test_login_retries_one_unavailable_account_check(monkeypatch, login_clock, tmp_path):
+    requests = []
+
+    def unavailable(*args, **kwargs):
+        requests.append(login_clock.now)
+        raise codex_auth.AccountCheckUnavailable("Could not reach Google.")
+
+    monkeypatch.setattr(plugin, "read_google_cookies", lambda *args, **kwargs: COOKIES)
+    monkeypatch.setattr(plugin, "check_google_account", unavailable)
+    process = SimpleNamespace(poll=lambda: None)
+    with pytest.raises(codex_auth.AccountCheckUnavailable):
+        plugin._wait_for_verified_session(process, tmp_path, ACCOUNT.email, deadline=30)
+    assert requests == [0, 10]
+
+
+def test_login_accepts_a_new_snapshot_after_a_normal_exit(monkeypatch, login_clock, tmp_path):
+    requests = []
+
+    def snapshot(*args, **kwargs):
+        if login_clock.now == 0:
+            return COOKIES
+        return [{**COOKIES[0], "value": "final-test-cookie"}]
+
+    def check(rows, email, host, *, deadline):
+        requests.append(login_clock.now)
+        if rows == COOKIES:
+            raise codex_auth.SignInRequired("Sign in to Automation.")
+        return ACCOUNT
+
+    monkeypatch.setattr(plugin, "read_google_cookies", snapshot)
+    monkeypatch.setattr(plugin, "check_google_account", check)
+    process = SimpleNamespace(poll=lambda: 0 if login_clock.now >= 1 else None)
+    assert (
+        plugin._wait_for_verified_session(process, tmp_path, ACCOUNT.email, deadline=20) == ACCOUNT
+    )
+    assert requests == [0, 5]
+
+
+def test_login_checks_the_host_that_can_receive_a_host_only_cookie(
+    monkeypatch, login_clock, tmp_path
+):
+    rows = [{**COOKIES[0], "domain": "notebook.google.com"}]
+
+    def check(candidate, email, host, *, deadline):
+        assert candidate == rows
+        assert host == "notebook.google.com"
+        return ACCOUNT
+
+    monkeypatch.setattr(plugin, "read_google_cookies", lambda *args, **kwargs: rows)
+    monkeypatch.setattr(plugin, "check_google_account", check)
+    process = SimpleNamespace(poll=lambda: None)
+    assert (
+        plugin._wait_for_verified_session(process, tmp_path, ACCOUNT.email, deadline=20) == ACCOUNT
+    )
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "message"),
+    [(None, "timed out before a session"), (0, "Firefox closed before"), (-9, "exit code -9")],
+)
+def test_login_reports_exit_or_timeout_without_a_session(
+    monkeypatch, login_clock, tmp_path, exit_code, message
+):
+    def unexpected_check(*args, **kwargs):
+        pytest.fail("The launcher sent a request without a session candidate.")
+
+    monkeypatch.setattr(plugin, "read_google_cookies", lambda *args, **kwargs: [])
+    monkeypatch.setattr(plugin, "check_google_account", unexpected_check)
+    with pytest.raises(codex_auth.SetupError, match=message):
+        plugin._wait_for_verified_session(
+            SimpleNamespace(poll=lambda: exit_code), tmp_path, ACCOUNT.email, deadline=3
+        )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        codex_auth.SetupError("Google returned a different account."),
+        codex_auth.SetupError("Google limited the account check."),
+    ],
+)
+def test_login_stops_and_skips_storage_on_a_terminal_check_error(plugin_state, monkeypatch, error):
+    paths = []
+
+    @contextmanager
+    def launch(path, executable):
+        paths.append(path)
+        yield SimpleNamespace(poll=lambda: None)
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(plugin, "open_firefox_profile", launch)
+    monkeypatch.setattr(plugin, "read_google_cookies", lambda *args, **kwargs: COOKIES)
+    monkeypatch.setattr(plugin, "check_google_account", fail)
+    monkeypatch.setattr(plugin, "keystore_available", lambda: True)
+    with pytest.raises(codex_auth.SetupError, match=error.message):
+        plugin._login(ACCOUNT.email)
+    assert paths and not paths[0].exists()
+    assert not plugin.get_storage_status(plugin.PROFILE)["has_marker"]
+
+
+def test_first_login_save_failure_removes_only_the_unsaved_marker(plugin_state, monkeypatch):
+    def fail(**kwargs):
+        raise OSError("Cannot save the test profile.")
+
+    manager = SimpleNamespace(save_profile=fail)
+    with pytest.raises(codex_auth.SetupError, match="Could not save"):
+        plugin._save_verified_session(manager, ACCOUNT, replacing=False, revision=None)
+    assert not plugin.get_storage_status(plugin.PROFILE)["has_marker"]
+
+
+def test_cancelled_login_removes_the_browser_profile_and_preserves_the_session(
+    plugin_state, monkeypatch, fake_credential_store
+):
+    manager = AuthManager(plugin.PROFILE)
+    plugin.mark_new_profile_protected(plugin.PROFILE)
+    existing = manager.save_profile(
+        COOKIES, email=ACCOUNT.email, base_host=ACCOUNT.base_host, require_protected=True
+    )
+    closed = []
+
+    @contextmanager
+    def launch(path, executable):
+        try:
+            yield SimpleNamespace(poll=lambda: None)
+        finally:
+            closed.append(path)
+
+    def cancel(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(plugin, "open_firefox_profile", launch)
+    monkeypatch.setattr(plugin, "read_google_cookies", cancel)
+    monkeypatch.setattr(plugin, "keystore_available", lambda: True)
+    with pytest.raises(KeyboardInterrupt):
+        plugin._login(ACCOUNT.email)
+    assert closed and not closed[0].exists()
+    assert manager.load_profile(require_protected=True).revision == existing.revision
+
+
+def test_first_login_does_not_replace_a_concurrent_profile(plugin_state, fake_credential_store):
+    manager = AuthManager(plugin.PROFILE)
+    plugin.mark_new_profile_protected(plugin.PROFILE)
+    existing = manager.save_profile(
+        COOKIES, email=ACCOUNT.email, base_host=ACCOUNT.base_host, require_protected=True
+    )
+    with pytest.raises(codex_auth.SetupError, match="profile changed"):
+        plugin._save_verified_session(manager, ACCOUNT, replacing=False, revision=None)
+    assert manager.load_profile(require_protected=True).revision == existing.revision
 
 
 def test_serve_checks_profile_and_isolates_auth_before_start(monkeypatch, plugin_state):

@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Codex plugin checks sign-in while Firefox is open and closes the separate browser after Google confirms the Automation account.
 - The Codex plugin accepts session cookies after a session update. It verifies the saved account before it uses new session data.
 - Source receipts distinguish local input errors, unconfirmed writes, and confirmed writes. A confirmed write stays confirmed if processing fails.
 - A URL list uses one operation ID for each URL. Repeating the list with the same IDs returns its saved receipts.

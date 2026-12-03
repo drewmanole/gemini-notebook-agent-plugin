@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass, replace
 from html.parser import HTMLParser
 from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
+from time import monotonic
 from urllib.request import Request
 
 import httpx
@@ -23,6 +24,8 @@ PROFILE = "automation"
 BROWSER_BACKEND = "codex_firefox"
 HOSTS = ("notebooklm.google.com", "notebook.google.com")
 COOKIE_DOMAINS = {"google.com", *HOSTS}
+_SIGN_IN_COOKIE_NAMES = ("SID", "__Secure-1PSID", "__Secure-3PSID")
+_ACCOUNT_CHECK_TIMEOUT = 15.0
 _MAX_EXPIRY_SECONDS = 253402300799
 EMAIL = re.compile(r"[^\s@]+@[^\s@]+")
 ASSIGNMENT = re.compile(
@@ -51,6 +54,18 @@ class SetupError(AuthenticationError):
 
     def __init__(self, message: str):
         super().__init__(message, hint="")
+
+
+class SignInRequired(SetupError):
+    """Google requires sign-in before it can verify the account."""
+
+
+class AccountCheckUnavailable(SetupError):
+    """The connection or Google service cannot complete the account check."""
+
+
+class AccountCheckTimedOut(SetupError):
+    """The time for the account check expired."""
 
 
 @dataclass(frozen=True, repr=False)
@@ -207,10 +222,44 @@ def make_cookie_jar(rows: list[dict] | dict[str, str]) -> CookieJar:
     return jar
 
 
+def has_session_candidate(rows: list[dict], preferred_host: str | None = None) -> bool:
+    """Check locally for an unexpired session cookie that a Notebook host can receive."""
+    candidates = [
+        row
+        for row in rows
+        if isinstance(row, dict) and row.get("name") in _SIGN_IN_COOKIE_NAMES and row.get("value")
+    ]
+    if not candidates:
+        return False
+    try:
+        jar = make_cookie_jar(candidates)
+    except SetupError:
+        return False
+    hosts = (preferred_host,) if preferred_host in HOSTS else HOSTS
+    for host in hosts:
+        target = Request(f"https://{host}/?authuser=0")
+        jar.add_cookie_header(target)
+        if target.has_header("Cookie"):
+            return True
+    return False
+
+
 def _notebook_origin(url: httpx.URL) -> bool:
     return (
         url.scheme == "https"
         and url.host in HOSTS
+        and url.port in {None, 443}
+        and not url.userinfo
+        and not url.fragment
+    )
+
+
+def _is_login_redirect(url: httpx.URL) -> bool:
+    if _notebook_origin(url):
+        return url.path == "/login" or url.path.startswith("/login/")
+    return (
+        url.scheme == "https"
+        and url.host == "accounts.google.com"
         and url.port in {None, 443}
         and not url.userinfo
         and not url.fragment
@@ -245,10 +294,21 @@ def cookie_client_options(jar: CookieJar, *, asynchronous: bool = False) -> dict
     }
 
 
+def _account_check_timeout(deadline: float | None) -> float:
+    if deadline is None:
+        return _ACCOUNT_CHECK_TIMEOUT
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise AccountCheckTimedOut("The Google account check timed out.")
+    return min(_ACCOUNT_CHECK_TIMEOUT, remaining)
+
+
 def check_google_account(
     rows: list[dict] | dict[str, str],
     expected_email: str,
     preferred_host: str | None = None,
+    *,
+    deadline: float | None = None,
 ) -> VerifiedAccount:
     """Check the account and read the session in one bounded GET sequence."""
     jar = make_cookie_jar(rows)
@@ -256,14 +316,25 @@ def check_google_account(
     url = httpx.URL(f"https://{host}/?authuser=0")
     try:
         with httpx.Client(
-            **cookie_client_options(jar), follow_redirects=False, timeout=15
+            **cookie_client_options(jar),
+            follow_redirects=False,
+            timeout=_account_check_timeout(deadline),
         ) as client:
             for _ in range(4):
-                with client.stream("GET", url) as response:
+                request_options = (
+                    {} if deadline is None else {"timeout": _account_check_timeout(deadline)}
+                )
+                with client.stream("GET", url, **request_options) as response:
+                    _account_check_timeout(deadline)
                     if response.is_redirect and response.headers.get("location"):
-                        target = url.join(response.headers["location"])
-                        if target.host == "accounts.google.com":
+                        try:
+                            target = url.join(response.headers["location"])
+                        except (httpx.InvalidURL, ValueError):
                             raise SetupError(
+                                "Google returned an unexpected Notebook redirect."
+                            ) from None
+                        if _is_login_redirect(target):
+                            raise SignInRequired(
                                 "The saved Google session expired. Sign in to Automation again."
                             )
                         if not _notebook_origin(target) or target.path != "/":
@@ -273,16 +344,22 @@ def check_google_account(
                     if response.status_code == 429:
                         raise SetupError("Google limited the account check. Try again later.")
                     if response.status_code == 401:
-                        raise SetupError(
+                        raise SignInRequired(
                             "Google rejected the saved session. Sign in to Automation again."
                         )
                     if response.status_code != 200:
-                        raise SetupError(
+                        error = (
+                            AccountCheckUnavailable
+                            if 500 <= response.status_code < 600
+                            else SetupError
+                        )
+                        raise error(
                             f"Google returned HTTP {response.status_code} during the account check."
                         )
 
                     body = bytearray()
-                    for chunk in response.iter_bytes(chunk_size=65536):
+                    for chunk in response.iter_bytes():
+                        _account_check_timeout(deadline)
                         body.extend(chunk)
                         if len(body) > 4 * 1024 * 1024:
                             raise SetupError(
@@ -295,10 +372,11 @@ def check_google_account(
                             "The Notebook page has an invalid text encoding."
                         ) from None
                     if "landing-header-signin" in page:
-                        raise SetupError(
+                        raise SignInRequired(
                             "The saved Google session expired. Sign in to Automation again."
                         )
                     csrf, session, build = _bootstrap(page, expected_email)
+                    _account_check_timeout(deadline)
                     return VerifiedAccount(
                         expected_email,
                         cookie_jar_to_list(client.cookies, allowed_domains=COOKIE_DOMAINS),
@@ -308,7 +386,8 @@ def check_google_account(
                         url.host,
                     )
     except httpx.RequestError:
-        raise SetupError(
+        _account_check_timeout(deadline)
+        raise AccountCheckUnavailable(
             "Could not reach Google to check the account. Check your connection."
         ) from None
     raise SetupError("Google returned too many redirects during the account check.")
