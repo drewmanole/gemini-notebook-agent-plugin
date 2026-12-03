@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for DownloadMixin."""
 
+import csv
 import os
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -11,6 +12,7 @@ from notebooklm_tools.core.base import BaseClient
 from notebooklm_tools.core.download import DownloadMixin, _create_download_temp_path
 from notebooklm_tools.core.errors import (
     ArtifactDownloadError,
+    ArtifactFormatError,
     ArtifactParseError,
     ClientAuthenticationError,
 )
@@ -234,6 +236,46 @@ class TestDownloadMixinMethods:
             "method": "GET",
             "url": "https://contribution.usercontent.google/download?c=download-token",
         }
+
+    @pytest.mark.parametrize(
+        ("artifact_id", "file_format", "filename", "message"),
+        [
+            ("xlsx-1", "csv", "table.csv", "available as XLSX"),
+            ("csv-1", "xlsx", "table.xlsx", "available as CSV"),
+            ("xlsx-1", "xlsx", "table.csv", "Use a .xlsx output path"),
+            ("xlsx-1", None, "table.csv", "available as XLSX"),
+        ],
+    )
+    def test_download_data_table_rejects_format_mismatch(
+        self, tmp_path, artifact_id, file_format, filename, message
+    ):
+        mixin = DownloadMixin(cookies={"SID": "cookie"}, csrf_token="test")
+        csv_artifact = ["csv-1", "Table", mixin.STUDIO_TYPE_DATA_TABLE, None, 3]
+        mixin._list_raw = Mock(return_value=[self._xlsx_artifact(), csv_artifact])
+        mixin._download_url_sync = Mock()
+        output = tmp_path / filename
+        output.write_bytes(b"existing output")
+
+        with pytest.raises(ArtifactFormatError, match=message):
+            mixin.download_data_table("nb-1", str(output), artifact_id, file_format=file_format)
+
+        assert output.read_bytes() == b"existing output"
+        mixin._download_url_sync.assert_not_called()
+
+    def test_download_data_table_selects_the_requested_format(self, tmp_path):
+        mixin = DownloadMixin(cookies={"SID": "cookie"}, csrf_token="test")
+        csv_artifact = ["csv-1", "Table", mixin.STUDIO_TYPE_DATA_TABLE, None, 3]
+        rows = [[0, 1, ["Name"]], [1, 2, ["Ada"]]]
+        csv_artifact.extend([None] * 13)
+        csv_artifact.append([[[[[None, None, None, None, [None, None, rows]]]]]])
+        mixin._list_raw = Mock(return_value=[self._xlsx_artifact(), csv_artifact])
+        mixin._download_url_sync = Mock()
+        output = tmp_path / "table.csv"
+
+        assert mixin.download_data_table("nb-1", str(output)) == str(output)
+        with output.open(newline="", encoding="utf-8-sig") as written:
+            assert list(csv.reader(written)) == [["Name"], ["Ada"]]
+        mixin._download_url_sync.assert_not_called()
 
     @staticmethod
     def _generic_file_artifact(metadata: list[str]) -> list:

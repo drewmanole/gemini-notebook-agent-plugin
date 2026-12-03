@@ -50,4 +50,8 @@ Restart Codex and select **Gemini Notebook Automation**. Use a notebook URL or t
 
 Supply an operation ID for each source. Keep the IDs after an interruption. Use `operations_get` to read the saved receipt. Use `operations_reconcile` to read the current state of an exact source ID. An `ok` receipt confirms the write. Check `processing_status` before you use the source. If the receipt shows `not_sent`, correct the local input before you request a new operation. If it shows `unknown`, keep the original ID and check the notebook before you request another write.
 
+For `batch(action="add_source")` and a `pipeline` run that adds sources, supply one UUID in `operation_id`. Keep the notebook selection and the source or pipeline inputs the same if you repeat the call. Read each source receipt with its own `operation_id`. An unconfirmed source stops the remaining writes.
+
+Confirm Studio and notebook deletion steps before a pipeline run. Confirm Studio creation for a batch. In a pipeline that adds sources, put notebook and Studio writes after the first source. If a repeat finds the first source receipt, it stops before these other writes. Check their status before you request them again.
+
 Before you update the plugin, stop running copies of its MCP server. The new server transfers the existing receipts when it first opens the journal. Use the updated server to access the journal after this transfer.

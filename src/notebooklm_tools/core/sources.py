@@ -1201,14 +1201,30 @@ class SourceMixin(BaseClient):
             return None
 
         if result and isinstance(result, list):
-            source_id = self._guarded_registration_id(result) if strict else extract_id(result)
+            source_id = (
+                self._guarded_registration_id(result, filename) if strict else extract_id(result)
+            )
             if source_id:
                 return source_id
 
         raise FileUploadError(filename, "Failed to get SOURCE_ID from registration response")
 
-    def _guarded_registration_id(self, result: list[Any]) -> str | None:
+    def _guarded_registration_id(self, result: list[Any], filename: str) -> str | None:
         """Read the single source ID from the registration response."""
+        match result:
+            case [primary_rows, None, [repeated_rows]]:
+                # Google can return the same source record in two fields.
+                source_ids: set[str] = set()
+                for rows in (primary_rows, repeated_rows):
+                    match rows:
+                        case [[[str() as source_id], name, *_]] if name == filename:
+                            if not self._confirmed_source_id(source_id):
+                                return None
+                            source_ids.add(source_id)
+                        case _:
+                            return None
+                return source_ids.pop() if len(source_ids) == 1 else None
+
         value: Any = result[1] if len(result) == 2 and result[0] is None else result
         while isinstance(value, list) and len(value) == 1:
             value = value[0]

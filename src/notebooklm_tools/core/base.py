@@ -533,6 +533,7 @@ class BaseClient:
             "NOTEBOOKLM_CONVERSATION_MAX_CHARS_PER_TURN", default=100_000
         )
         self._conversation_cache: OrderedDict[str, list[ConversationTurn]] = OrderedDict()
+        self._conversation_notebooks: dict[str, str] = {}
 
         # Request counter for _reqid parameter (required for query endpoint)
         self._reqid_counter = random.randint(100000, 999999)
@@ -548,7 +549,7 @@ class BaseClient:
         # Lock for thread-safe access to mutable instance state.
         # FastMCP dispatches sync tool functions into a thread pool, so
         # concurrent MCP tool calls share this singleton client instance.
-        # The lock protects: _client, _reqid_counter, _conversation_cache,
+        # The lock protects: _client, _reqid_counter, the conversation cache,
         # _source_rpc_version, csrf_token, _session_id, cookies.
         # It is never held during network I/O.
         self._state_lock = threading.Lock()

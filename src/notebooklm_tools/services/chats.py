@@ -26,10 +26,7 @@ logger = logging.getLogger(__name__)
 def _get_client(profile: str | None = None) -> NotebookLMClient:
     """Get an authenticated NotebookLM client for a profile.
 
-    Falls back to the configured default profile (`nlm login switch`) when
-    none is given, matching cli/utils.get_client() and mcp/tools/_utils.get_client()
-    — MCP tools don't expose a profile param, so this is the only thing that
-    makes them respect a non-"default"-named active profile.
+    Use the default profile from `nlm login switch` if there is no profile.
     """
     profile = profile or get_config().auth.default_profile
     auth = AuthManager(profile)
@@ -93,20 +90,24 @@ def _get_transcript(
 
     `get_conversation_turns()` fetches real history from NotebookLM's server,
     so past chats are visible even on a fresh CLI invocation or MCP session.
-    Falls back to the in-process cache (`get_conversation_history()`) only if
-    the server call fails or returns nothing — e.g. for a conversation
-    created moments ago in this same process.
+    Use the local cache if the server returns no turns. Do not change the cache
+    order when reading history.
     """
     turns = client.get_conversation_turns(notebook_id, conversation_id, limit=limit)
     if turns:
         return turns
-    return client.get_conversation_history(conversation_id) or []
+    return (
+        client.get_conversation_history(conversation_id, notebook_id=notebook_id, mark_used=False)
+        or []
+    )
 
 
 def list_chat_sessions(
     notebook: str,
     limit: int = 20,
     profile: str | None = None,
+    *,
+    client: NotebookLMClient | None = None,
 ) -> dict[str, Any]:
     """List all chat sessions for a notebook.
 
@@ -114,23 +115,29 @@ def list_chat_sessions(
         notebook: Notebook ID or title alias
         limit: Max sessions to return (default: 20)
         profile: NLM profile name (default: configured default profile)
+        client: Authenticated client from the caller.
 
     Returns:
         Dict with notebook_id, notebook_title, and sessions list.
     """
-    client = _get_client(profile)
+    if client is None:
+        client = _get_client(profile)
     notebook_id, notebook_title = _resolve_notebook(client, notebook)
 
-    # Fetch persistent conversation ID from server
-    conv_id = client.get_conversation_id(notebook_id)
+    cached_ids = client.get_cached_conversation_ids(notebook_id)
+    persistent_id = client.get_conversation_id(notebook_id)
+    active_id = persistent_id or next(iter(cached_ids), None)
+    conversation_ids = dict.fromkeys([*cached_ids, persistent_id] if persistent_id else cached_ids)
     sessions = []
 
-    if conv_id:
-        # `limit` here bounds the number of *sessions* returned (currently at
-        # most 1, since a notebook has a single persistent conversation) —
-        # it is unrelated to how many turns we fetch to compute turn_count,
-        # so we don't pass it through to the turn fetch below.
-        history = _get_transcript(client, notebook_id, conv_id)
+    for conv_id in list(conversation_ids)[: max(0, limit)]:
+        if conv_id == persistent_id:
+            history = _get_transcript(client, notebook_id, conv_id)
+        else:
+            history = (
+                client.get_conversation_history(conv_id, notebook_id=notebook_id, mark_used=False)
+                or []
+            )
         first_turn = history[0] if history else {}
         preview = first_turn.get("query", "Empty chat session")
         sessions.append(
@@ -138,14 +145,14 @@ def list_chat_sessions(
                 "conversation_id": conv_id,
                 "turn_count": len(history),
                 "preview": preview,
-                "is_active": True,
+                "is_active": conv_id == active_id,
             }
         )
 
     return {
         "notebook_id": notebook_id,
         "notebook_title": notebook_title,
-        "sessions": sessions[:limit],
+        "sessions": sessions,
     }
 
 
@@ -153,6 +160,8 @@ def get_chat_session(
     notebook: str,
     conversation_id: str | None = None,
     profile: str | None = None,
+    *,
+    client: NotebookLMClient | None = None,
 ) -> dict[str, Any]:
     """Get details and transcript for a specific chat session.
 
@@ -160,14 +169,18 @@ def get_chat_session(
         notebook: Notebook ID or title alias
         conversation_id: Optional conversation ID. If None, retrieves latest session.
         profile: NLM profile name (default: configured default profile)
+        client: Authenticated client from the caller.
 
     Returns:
         Dict with conversation details and turn transcript.
     """
-    client = _get_client(profile)
+    if client is None:
+        client = _get_client(profile)
     notebook_id, notebook_title = _resolve_notebook(client, notebook)
 
     target_conv_id = conversation_id or client.get_conversation_id(notebook_id)
+    if not target_conv_id:
+        target_conv_id = next(iter(client.get_cached_conversation_ids(notebook_id)), None)
     if not target_conv_id:
         raise NotFoundError(
             message=f"No active chat session found for notebook '{notebook}'",
@@ -207,6 +220,8 @@ def export_chat_session(
     format: str = "md",
     output_file: str | None = None,
     profile: str | None = None,
+    *,
+    client: NotebookLMClient | None = None,
 ) -> dict[str, Any]:
     """Export a chat session to Markdown or JSON.
 
@@ -216,11 +231,12 @@ def export_chat_session(
         format: Export format ("md" or "json", default: "md")
         output_file: Optional output file path
         profile: NLM profile name (default: configured default profile)
+        client: Authenticated client from the caller.
 
     Returns:
         Dict with status, content, and file path if written.
     """
-    session_data = get_chat_session(notebook, conversation_id, profile)
+    session_data = get_chat_session(notebook, conversation_id, profile, client=client)
     fmt = format.lower()
     if fmt not in ("md", "json", "markdown"):
         raise ValidationError(f"Unsupported format '{format}'. Allowed formats: 'md', 'json'.")
@@ -263,6 +279,8 @@ def save_chat_to_note(
     turn_index: int | None = None,
     title: str | None = None,
     profile: str | None = None,
+    *,
+    client: NotebookLMClient | None = None,
 ) -> dict[str, Any]:
     """Save a chat turn or full chat session as a Note in the notebook.
 
@@ -272,11 +290,14 @@ def save_chat_to_note(
         turn_index: Optional 1-indexed turn to save. If None, saves full chat.
         title: Optional note title
         profile: NLM profile name
+        client: Authenticated client from the caller.
 
     Returns:
         Dict with created note details.
     """
-    session_data = get_chat_session(notebook, conversation_id, profile)
+    if client is None:
+        client = _get_client(profile)
+    session_data = get_chat_session(notebook, conversation_id, profile, client=client)
     transcript = session_data["transcript"]
     if not transcript:
         raise ValidationError("Cannot save empty chat session to Note.")
@@ -296,8 +317,5 @@ def save_chat_to_note(
 
     content = "\n---\n".join(content_lines)
 
-    # create_note() takes an authenticated client + resolved notebook_id (not
-    # a notebook alias/profile pair), so build a client for it directly.
-    client = _get_client(profile)
     notebook_id = session_data["notebook_id"]
     return create_note(client, notebook_id, content, note_title)

@@ -69,7 +69,7 @@ class ConversationMixin(BaseClient):
     # =========================================================================
 
     def _build_conversation_history(
-        self, conversation_id: str
+        self, conversation_id: str, *, notebook_id: str | None = None
     ) -> list[list[str | None | int]] | None:
         """Build the conversation history array for follow-up queries.
 
@@ -85,13 +85,7 @@ class ConversationMixin(BaseClient):
         Returns:
             List in Chrome's expected format, or None if no history exists
         """
-        with self._state_lock:
-            if conversation_id in self._conversation_cache:
-                # Mark as recently used for LRU eviction.
-                self._conversation_cache.move_to_end(conversation_id)
-                turns = list(self._conversation_cache[conversation_id])
-            else:
-                turns = []
+        turns = self._cached_turns(conversation_id, notebook_id)
         if not turns:
             return None
 
@@ -104,7 +98,9 @@ class ConversationMixin(BaseClient):
 
         return history if history else None
 
-    def _cache_conversation_turn(self, conversation_id: str, query: str, answer: str) -> None:
+    def _cache_conversation_turn(
+        self, conversation_id: str, query: str, answer: str, *, notebook_id: str | None = None
+    ) -> None:
         """Cache a conversation turn for future follow-up queries.
 
         The cache is bounded (Issue #213) so long-lived MCP server processes don't
@@ -121,6 +117,9 @@ class ConversationMixin(BaseClient):
         cap (useful for tests).
         """
         with self._state_lock:
+            owner = self._conversation_notebooks.get(conversation_id)
+            if notebook_id is not None and owner is not None and notebook_id != owner:
+                return
             # Per-turn answer truncation (safety net; queries are user input and
             # not truncated).
             if self._max_chars_per_turn > 0 and len(answer) > self._max_chars_per_turn:
@@ -132,12 +131,15 @@ class ConversationMixin(BaseClient):
                     self._max_conversations > 0
                     and len(self._conversation_cache) >= self._max_conversations
                 ):
-                    self._conversation_cache.popitem(last=False)
+                    evicted_id, _ = self._conversation_cache.popitem(last=False)
+                    self._conversation_notebooks.pop(evicted_id, None)
                 self._conversation_cache[conversation_id] = []
             else:
                 # Existing conversation — mark as recently used.
                 self._conversation_cache.move_to_end(conversation_id)
 
+            if notebook_id is not None:
+                self._conversation_notebooks[conversation_id] = notebook_id
             turn_number = len(self._conversation_cache[conversation_id]) + 1
             turn = ConversationTurn(query=query, answer=answer, turn_number=turn_number)
             self._conversation_cache[conversation_id].append(turn)
@@ -164,17 +166,41 @@ class ConversationMixin(BaseClient):
         with self._state_lock:
             if conversation_id in self._conversation_cache:
                 del self._conversation_cache[conversation_id]
+                self._conversation_notebooks.pop(conversation_id, None)
                 return True
             return False
 
-    def get_conversation_history(self, conversation_id: str) -> list[dict[str, str | int]] | None:
-        """Get the conversation history for a specific conversation."""
+    def get_cached_conversation_ids(self, notebook_id: str) -> list[str]:
+        """List cached conversation IDs for this notebook, most recent use first."""
         with self._state_lock:
-            if conversation_id in self._conversation_cache:
-                self._conversation_cache.move_to_end(conversation_id)
-                turns = list(self._conversation_cache[conversation_id])
-            else:
-                turns = []
+            return [
+                conversation_id
+                for conversation_id in reversed(self._conversation_cache)
+                if self._conversation_notebooks.get(conversation_id) == notebook_id
+            ]
+
+    def _cached_turns(
+        self, conversation_id: str, notebook_id: str | None, *, mark_used: bool = True
+    ) -> list[ConversationTurn]:
+        with self._state_lock:
+            if conversation_id in self._conversation_cache and (
+                notebook_id is None
+                or self._conversation_notebooks.get(conversation_id) == notebook_id
+            ):
+                if mark_used:
+                    self._conversation_cache.move_to_end(conversation_id)
+                return list(self._conversation_cache[conversation_id])
+            return []
+
+    def get_conversation_history(
+        self,
+        conversation_id: str,
+        *,
+        notebook_id: str | None = None,
+        mark_used: bool = True,
+    ) -> list[dict[str, str | int]] | None:
+        """Get the conversation history for a specific conversation."""
+        turns = self._cached_turns(conversation_id, notebook_id, mark_used=mark_used)
         if not turns:
             return None
 
@@ -264,6 +290,10 @@ class ConversationMixin(BaseClient):
             chronological order (oldest first), or None if the server
             returned no turns (new/empty conversation) or the call failed.
         """
+        with self._state_lock:
+            owner = self._conversation_notebooks.get(conversation_id)
+            if owner is not None and owner != notebook_id:
+                return None
         try:
             result = self._call_rpc(
                 self.RPC_GET_CONVERSATION_TURNS,
@@ -351,10 +381,18 @@ class ConversationMixin(BaseClient):
             path=f"/notebook/{notebook_id}",
             retry_server_errors=False,
         )
-        # Also clear local cache if present
+        if result is None:
+            return False
         with self._state_lock:
-            self._conversation_cache.pop(conversation_id, None)
-        return result is not None
+            cached_ids = [
+                cached_id
+                for cached_id, owner in self._conversation_notebooks.items()
+                if owner == notebook_id
+            ]
+            for cached_id in [conversation_id, *cached_ids]:
+                self._conversation_cache.pop(cached_id, None)
+                self._conversation_notebooks.pop(cached_id, None)
+        return True
 
     # =========================================================================
     # Query Operations
@@ -444,14 +482,18 @@ class ConversationMixin(BaseClient):
                     )
                     if server_conv_id:
                         conversation_id = server_conv_id
-                        conversation_history = self._build_conversation_history(conversation_id)
+                        conversation_history = self._build_conversation_history(
+                            conversation_id, notebook_id=notebook_id
+                        )
                     else:
                         conversation_id = str(uuid.uuid4())
                         conversation_history = None
         else:
             # Check if we have cached history for this conversation
             assert conversation_id is not None
-            conversation_history = self._build_conversation_history(conversation_id)
+            conversation_history = self._build_conversation_history(
+                conversation_id, notebook_id=notebook_id
+            )
 
         assert conversation_id is not None
 
@@ -576,25 +618,32 @@ class ConversationMixin(BaseClient):
         # returns its own conversation ID which tracks the chat across sessions.
         if server_conv_id and server_conv_id != conversation_id:
             with self._state_lock:
-                # Migrate local cache to the server-assigned ID. Use
-                # move_to_end unconditionally so the migrated key is at MRU
-                # even if server_conv_id was already in the cache (in which
-                # case the assignment doesn't reorder it on its own).
-                if conversation_id in self._conversation_cache:
+                # Use the server ID for turns from this notebook.
+                if (
+                    self._conversation_notebooks.get(conversation_id) == notebook_id
+                    and self._conversation_notebooks.get(server_conv_id, notebook_id) == notebook_id
+                ):
                     self._conversation_cache[server_conv_id] = self._conversation_cache.pop(
                         conversation_id
                     )
-                self._conversation_cache.move_to_end(server_conv_id)
+                    self._conversation_notebooks.pop(conversation_id)
+                    self._conversation_notebooks[server_conv_id] = notebook_id
+                    self._conversation_cache.move_to_end(server_conv_id)
             conversation_id = server_conv_id
 
         # Cache this turn for future follow-ups (only if we got an answer)
         if answer_text:
-            self._cache_conversation_turn(conversation_id, query_text, answer_text)
+            self._cache_conversation_turn(
+                conversation_id, query_text, answer_text, notebook_id=notebook_id
+            )
 
         # Calculate turn number
         with self._state_lock:
-            turns = self._conversation_cache.get(conversation_id, [])
-            turn_number = len(turns)
+            turn_number = (
+                len(self._conversation_cache.get(conversation_id, []))
+                if self._conversation_notebooks.get(conversation_id) == notebook_id
+                else 0
+            )
 
         return {
             "answer": answer_text,

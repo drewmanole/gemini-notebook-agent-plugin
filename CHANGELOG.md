@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Codex plugin accepts session cookies after a session update. It verifies the saved account before it uses new session data.
 - Source receipts distinguish local input errors, unconfirmed writes, and confirmed writes. A confirmed write stays confirmed if processing fails.
 - A URL list uses one operation ID for each URL. Repeating the list with the same IDs returns its saved receipts.
+- The protected plugin reads the source ID from the file registration response before it sends the file.
+- Table downloads check the available format before they write a CSV or XLSX file.
+- Tag search matches tags that contain more than one word.
+- The MCP can read, export, and save a new chat before Google returns it in chat history.
+- Protected batch and pipeline runs use stable operation IDs for source writes. An unconfirmed write stops the remaining writes.
 
 ## [0.16.10] - 2026-11-30
 

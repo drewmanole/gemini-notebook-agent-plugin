@@ -35,7 +35,7 @@ def test_data_table_download_uses_xlsx_extension_for_xlsx_artifact():
 
     get_status.assert_called_once_with(client, "nb-1", include_details=False)
     simple_download.assert_called_once_with(
-        "nb-1", "data_table", None, None, "table.xlsx", client=client
+        "nb-1", "data_table_xlsx", None, None, "table.xlsx", client=client
     )
 
 
@@ -85,7 +85,7 @@ def test_data_table_download_preserves_explicit_output_without_status_lookup():
     get_client.assert_not_called()
     get_status.assert_not_called()
     simple_download.assert_called_once_with(
-        "nb-1", "data_table", "custom.xlsx", "xlsx-1", "table.csv"
+        "nb-1", "data_table_xlsx", "custom.xlsx", "xlsx-1", "table.csv"
     )
 
 

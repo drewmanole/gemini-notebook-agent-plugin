@@ -204,8 +204,8 @@ def tag_list() -> TagListResult:
 def smart_select(query: str) -> SmartSelectResult:
     """Select notebooks relevant to a query based on tags.
 
-    Uses simple keyword matching: splits query into words and matches
-    against notebook tags. Notebooks are ranked by number of matching tags.
+    Match each tag as a full word or phrase. Rank notebooks by the number of
+    matching tags.
 
     Args:
         query: Natural language query or comma-separated tags
@@ -230,14 +230,16 @@ def smart_select(query: str) -> SmartSelectResult:
             "count": 0,
         }
 
-    query_terms = {t.strip().lower() for t in query.replace(",", " ").split() if t.strip()}
+    query_parts = [f" {' '.join(part.lower().split())} " for part in query.split(",")]
 
     scored: list[tuple[int, TagEntry]] = []
     for entry in all_tags.values():
-        notebook_tags = set(entry["tags"])
-        matches = query_terms & notebook_tags
+        notebook_tags = {" ".join(tag.lower().split()) for tag in entry["tags"]}
+        matches = sum(
+            bool(tag) and any(f" {tag} " in part for part in query_parts) for tag in notebook_tags
+        )
         if matches:
-            scored.append((len(matches), entry))
+            scored.append((matches, entry))
 
     scored.sort(key=lambda x: x[0], reverse=True)
     matched = [entry for _, entry in scored]

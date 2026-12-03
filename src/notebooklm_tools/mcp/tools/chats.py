@@ -16,7 +16,7 @@ def chat_list(
         limit: Max chat sessions to return (default: 20)
     """
     try:
-        data = chats.list_chat_sessions(notebook=notebook_id, limit=limit)
+        data = chats.list_chat_sessions(notebook=notebook_id, limit=limit, client=get_client())
         return {
             "status": "success",
             "notebook_id": data["notebook_id"],
@@ -40,7 +40,9 @@ def chat_get(
     """
     try:
         conv_id = conversation_id if conversation_id else None
-        data = chats.get_chat_session(notebook=notebook_id, conversation_id=conv_id)
+        data = chats.get_chat_session(
+            notebook=notebook_id, conversation_id=conv_id, client=get_client()
+        )
         return {
             "status": "success",
             "notebook_id": data["notebook_id"],
@@ -69,7 +71,7 @@ def chat_export(
     try:
         conv_id = conversation_id if conversation_id else None
         data = chats.export_chat_session(
-            notebook=notebook_id, conversation_id=conv_id, format=format
+            notebook=notebook_id, conversation_id=conv_id, format=format, client=get_client()
         )
         return {
             "status": "success",
@@ -103,6 +105,7 @@ def chat_save_to_note(
             conversation_id=conversation_id,
             turn_index=turn or None,
             title=title or None,
+            client=get_client(),
         )
         return {"status": "success", **data}
     except Exception as e:

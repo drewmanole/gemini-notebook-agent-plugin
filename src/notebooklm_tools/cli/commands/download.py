@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import typer
@@ -471,13 +472,17 @@ def download_data_table(
 ):
     """Download Data Table (CSV or XLSX)."""
     if output is not None:
-        _simple_download(notebook_id, "data_table", output, artifact_id, "table.csv")
+        artifact_type = (
+            "data_table_xlsx" if Path(output).suffix.lower() == ".xlsx" else "data_table"
+        )
+        _simple_download(notebook_id, artifact_type, output, artifact_id, "table.csv")
         return
 
     # The legacy command accepts both CSV (type 9) and XLSX (type 10)
     # artifacts. Inspect the selected artifact before choosing the default
     # filename so an XLSX payload is not misleadingly saved as .csv.
     client = get_client()
+    artifact_type = "data_table"
     default_suffix = "table.csv"
     try:
         status = downloads_service.get_studio_status(
@@ -498,6 +503,7 @@ def download_data_table(
             else (candidates[0] if candidates else None)
         )
         if target and target.get("type") == "data_table_xlsx":
+            artifact_type = "data_table_xlsx"
             default_suffix = "table.xlsx"
     except ServiceError:
         # Let the actual download perform its normal readiness/error handling.
@@ -505,7 +511,7 @@ def download_data_table(
 
     _simple_download(
         notebook_id,
-        "data_table",
+        artifact_type,
         output,
         artifact_id,
         default_suffix,

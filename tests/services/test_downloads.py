@@ -6,7 +6,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from notebooklm_tools.core.errors import ArtifactDownloadError, ClientAuthenticationError
+from notebooklm_tools.core.errors import (
+    ArtifactDownloadError,
+    ArtifactFormatError,
+    ClientAuthenticationError,
+)
 from notebooklm_tools.services.downloads import (
     VALID_ARTIFACT_TYPES,
     VALID_OUTPUT_FORMATS,
@@ -133,6 +137,17 @@ class TestDownloadSync:
     def test_download_data_table(self, mock_client):
         result = download_sync(mock_client, "nb-1", "data_table", "/tmp/t.csv")
         assert result["path"] == "/tmp/table.csv"
+        mock_client.download_data_table.assert_called_once_with(
+            "nb-1", "/tmp/t.csv", None, file_format="csv"
+        )
+
+    def test_data_table_format_error_keeps_its_message(self, mock_client):
+        mock_client.download_data_table.side_effect = ArtifactFormatError(
+            "This table is available as XLSX."
+        )
+
+        with pytest.raises(ValidationError, match="available as XLSX"):
+            download_sync(mock_client, "nb-1", "data_table", "/tmp/t.csv")
 
     def test_download_generic_file(self, mock_client):
         result = download_sync(mock_client, "nb-1", "file", "/tmp/analysis.md", "file-1")
@@ -377,15 +392,29 @@ class TestDownloadAsync:
         result = await download_async(mock_client, "nb-1", "data_table", "/tmp/dt.csv")
         assert result["artifact_type"] == "data_table"
         assert result["path"] == "/tmp/table.csv"
-        mock_client.download_data_table.assert_called_once_with("nb-1", "/tmp/dt.csv", None)
+        mock_client.download_data_table.assert_called_once_with(
+            "nb-1", "/tmp/dt.csv", None, file_format="csv"
+        )
 
     @pytest.mark.asyncio
     async def test_download_xlsx_data_table_via_async(self, mock_client):
         """Issue #305: type-10 XLSX exports use the data-table downloader."""
+        mock_client.download_data_table.return_value = "/tmp/dt.xlsx"
         result = await download_async(mock_client, "nb-1", "data_table_xlsx", "/tmp/dt.xlsx")
         assert result["artifact_type"] == "data_table_xlsx"
-        assert result["path"] == "/tmp/table.csv"
-        mock_client.download_data_table.assert_called_once_with("nb-1", "/tmp/dt.xlsx", None)
+        assert result["path"] == "/tmp/dt.xlsx"
+        mock_client.download_data_table.assert_called_once_with(
+            "nb-1", "/tmp/dt.xlsx", None, file_format="xlsx"
+        )
+
+    @pytest.mark.asyncio
+    async def test_data_table_format_error_keeps_its_async_message(self, mock_client):
+        mock_client.download_data_table.side_effect = ArtifactFormatError(
+            "This table is available as XLSX."
+        )
+
+        with pytest.raises(ValidationError, match="available as XLSX"):
+            await download_async(mock_client, "nb-1", "data_table", "/tmp/t.csv")
 
     @pytest.mark.asyncio
     async def test_download_generic_file_via_async(self, mock_client):

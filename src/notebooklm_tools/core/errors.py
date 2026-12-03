@@ -78,6 +78,10 @@ class ArtifactDownloadError(ArtifactError):
         self.details = details
 
 
+class ArtifactFormatError(ArtifactError):
+    """Raised when the requested file format does not match the artifact."""
+
+
 class ArtifactNotFoundError(ArtifactError):
     """Raised when a specific artifact ID is not found.
 

@@ -13,6 +13,7 @@ from notebooklm_tools.core.sources import SourceMixin, open_source_file
 
 NOTEBOOK_ID = "11111111-1111-4111-8111-111111111111"
 SOURCE_ID = "22222222-2222-4222-8222-222222222222"
+OTHER_SOURCE_ID = "33333333-3333-4333-8333-333333333333"
 PDF_BYTES = b"%PDF-1.4\nExample PDF bytes.\n"
 GOOGLE_UPLOAD_URL = "https://notebook.google.com/upload/_/?upload_id=example-session"
 
@@ -139,6 +140,60 @@ def test_guarded_registration_requires_one_source_id(tmp_path, guarded_client, r
         client.add_file(NOTEBOOK_ID, path, strict=True)
 
     assert caught.value.source_id is None
+    assert transport.stages == ["registration"]
+
+
+def _source_row_registration(filename, repeated_id=SOURCE_ID, repeated_name=None):
+    source = [[SOURCE_ID], filename, [None, None, [1, 2], None, 3], [None, 5]]
+    repeated = [[repeated_id], repeated_name or filename, source[2], source[3]]
+    return [[source], None, [[repeated]]]
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        [None, [[SOURCE_ID]]],
+        _source_row_registration("example.pdf"),
+    ],
+    ids=["legacy", "repeated-source-record"],
+)
+def test_guarded_registration_passes_the_verified_id_to_upload(tmp_path, guarded_client, result):
+    client, transport = guarded_client
+    transport.registration_result = result
+    path = tmp_path / "example.pdf"
+    path.write_bytes(PDF_BYTES)
+    checkpoint = []
+
+    source = client.add_file(NOTEBOOK_ID, path, strict=True, on_registered=checkpoint.append)
+
+    assert source == {"id": SOURCE_ID, "title": path.name}
+    assert checkpoint == [SOURCE_ID]
+    assert transport.stages == ["registration", "upload_start", "upload_finalize"]
+    assert json.loads(transport.requests[1][1])["SOURCE_ID"] == SOURCE_ID
+    assert transport.requests[2][1] == PDF_BYTES
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        _source_row_registration("example.pdf", repeated_id=OTHER_SOURCE_ID),
+        _source_row_registration("example.pdf", repeated_name="another.pdf"),
+        _source_row_registration("another.pdf"),
+    ],
+    ids=["different-ids", "different-names", "wrong-name"],
+)
+def test_guarded_registration_rejects_unconfirmed_source_records(tmp_path, guarded_client, result):
+    client, transport = guarded_client
+    transport.registration_result = result
+    path = tmp_path / "example.pdf"
+    path.write_bytes(PDF_BYTES)
+    checkpoint = []
+
+    with pytest.raises(SourceMutationUnconfirmed, match="registration") as caught:
+        client.add_file(NOTEBOOK_ID, path, strict=True, on_registered=checkpoint.append)
+
+    assert caught.value.source_id is None
+    assert checkpoint == []
     assert transport.stages == ["registration"]
 
 

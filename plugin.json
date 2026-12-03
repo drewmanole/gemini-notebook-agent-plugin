@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "gemini-notebook-automation",
-  "version": "2026.12.4-beta",
+  "version": "2026.12.5-beta",
   "description": "Use a protected Automation account to work with Gemini Notebook from Codex.",
   "repository": "https://github.com/drewmanole/gemini-notebook-mcp-cli",
   "license": "MIT",

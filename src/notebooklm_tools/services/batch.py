@@ -1,7 +1,7 @@
 """Batch operations service — perform operations across multiple notebooks."""
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any
+from typing import Any, NotRequired
 
 from ..core.client import NotebookLMClient
 from . import chat as chat_service
@@ -10,6 +10,9 @@ from . import sources as sources_service
 from . import studio as studio_service
 from ._compat import TypedDict
 from .errors import ValidationError
+from .source_journal import SourceReceipt, receipt
+from .source_workflows import prepare_workflow_sources, workflow_source_error
+from .sources import guarded_plugin
 
 
 class BatchItemResult(TypedDict):
@@ -20,6 +23,7 @@ class BatchItemResult(TypedDict):
     success: bool
     result: Any
     error: str | None
+    receipt: NotRequired[SourceReceipt]
 
 
 class BatchResult(TypedDict):
@@ -141,6 +145,8 @@ def batch_add_source(
     tags: list[str] | None = None,
     all_notebooks: bool = False,
     max_concurrent: int = 3,
+    *,
+    operation_id: str | None = None,
 ) -> BatchResult:
     """Add the same source URL to multiple notebooks.
 
@@ -151,11 +157,22 @@ def batch_add_source(
         tags: Select by tags
         all_notebooks: All notebooks
         max_concurrent: Max parallel ops (lower default for writes)
+        operation_id: UUID for a recorded source batch.
     """
     if not source_url or not source_url.strip():
         raise ValidationError("Source URL is required.", user_message="Please provide a URL.")
 
+    recorded = operation_id is not None or guarded_plugin()
+    if recorded and operation_id is None:
+        raise ValidationError("Supply an operation ID for this source batch.")
     targets = _resolve_targets(client, notebook_names, tags, all_notebooks)
+    if recorded:
+        if not targets:
+            raise ValidationError("Select at least one notebook for the recorded batch.")
+        if not notebook_names or tags or all_notebooks:
+            targets = sorted(targets)
+        return _add_recorded_batch(client, targets, source_url, operation_id)
+
     if not targets:
         return {
             "operation": "batch_add_source",
@@ -169,6 +186,52 @@ def batch_add_source(
         return sources_service.add_source(client, nb_id, source_type="url", url=source_url)
 
     return _run_batch("batch_add_source", targets, add_fn, max_concurrent)
+
+
+def _add_recorded_batch(
+    client: NotebookLMClient,
+    targets: list[tuple[str, str]],
+    source_url: str,
+    operation_id: str | None,
+) -> BatchResult:
+    writes = prepare_workflow_sources(
+        client,
+        operation_id,
+        {"action": "batch_add_source", "notebook_ids": [notebook_id for notebook_id, _ in targets]},
+        [(notebook_id, {"source_type": "url", "url": source_url}) for notebook_id, _ in targets],
+    )
+    items: list[BatchItemResult] = []
+    stopped = False
+    for (notebook_id, title), write in zip(targets, writes, strict=True):
+        if stopped:
+            saved = write.previous or receipt(write.operation_id, "not_attempted")
+            result = None
+        else:
+            saved, result, _ = write.send(client)
+        outcome = saved["outcome"]
+        if outcome == "ok" and result is None:
+            result = write.saved_result(saved)
+        success = outcome == "ok"
+        error = None if success else workflow_source_error(saved)
+        items.append(
+            {
+                "notebook_id": notebook_id,
+                "notebook_title": title,
+                "success": success,
+                "result": result,
+                "error": error,
+                "receipt": saved,
+            }
+        )
+        stopped = stopped or not success
+    succeeded = sum(item["success"] for item in items)
+    return {
+        "operation": "batch_add_source",
+        "items": items,
+        "total": len(items),
+        "succeeded": succeeded,
+        "failed": len(items) - succeeded,
+    }
 
 
 def batch_create(

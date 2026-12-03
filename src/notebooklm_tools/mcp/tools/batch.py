@@ -2,6 +2,7 @@
 
 from ...services import batch as batch_service
 from ...services.errors import ServiceError
+from ...services.sources import guarded_plugin
 from ._utils import ResultDict, error_result, get_client, logged_tool
 
 
@@ -16,6 +17,7 @@ def batch(
     tags: str | None = None,
     all: bool = False,
     confirm: bool = False,
+    operation_id: str | None = None,
 ) -> ResultDict:
     """Perform batch operations across multiple notebooks.
 
@@ -35,13 +37,17 @@ def batch(
         notebook_names: Comma-separated notebook names or IDs
         tags: Comma-separated tags to select notebooks
         all: Apply to ALL notebooks
-        confirm: Must be True for delete action
+        confirm: Must be True for deletion and for Studio in the protected plugin
+        operation_id: UUID for add_source in the protected plugin. Use the same UUID
+            and notebook selection to read the same receipts after an interruption.
     """
     try:
         names = (
             [n.strip() for n in notebook_names.split(",") if n.strip()] if notebook_names else None
         )
         tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else None
+        if operation_id is not None and action != "add_source":
+            return error_result("Use operation_id for the add_source action.")
 
         if action == "query":
             if not query:
@@ -56,9 +62,15 @@ def batch(
                     "status": "error",
                     "error": "source_url parameter is required for action=add_source",
                 }
+            if guarded_plugin() and operation_id is None:
+                return error_result("Supply an operation ID for this source batch.")
             client = get_client()
-            result = batch_service.batch_add_source(client, source_url, names, tag_list, all)
-            return {"status": "success", **result}
+            options = {"operation_id": operation_id} if operation_id is not None else {}
+            result = batch_service.batch_add_source(
+                client, source_url, names, tag_list, all, **options
+            )
+            status = "partial" if options and result["failed"] else "success"
+            return {"status": status, **result}
 
         elif action == "create":
             if not titles:
@@ -83,6 +95,8 @@ def batch(
             return {"status": "success", **result}
 
         elif action == "studio":
+            if guarded_plugin() and not confirm:
+                return error_result("Confirm Studio creation for the selected notebooks.")
             client = get_client()
             result = batch_service.batch_studio(client, artifact_type, names, tag_list, all)
             return {"status": "success", **result}
