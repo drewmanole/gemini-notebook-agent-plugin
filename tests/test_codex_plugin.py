@@ -398,6 +398,30 @@ def test_login_checks_the_host_that_can_receive_a_host_only_cookie(
     )
 
 
+def test_login_checks_the_other_notebook_address_after_a_sign_in_redirect(
+    monkeypatch, login_clock, tmp_path
+):
+    requests = []
+
+    def snapshot(path, *, deadline, allow_locked_snapshot):
+        assert allow_locked_snapshot
+        return COOKIES
+
+    def check(rows, email, host, *, deadline):
+        requests.append((host, login_clock.now))
+        if host == "notebooklm.google.com":
+            raise codex_auth.SignInRequired("Google requested sign-in.")
+        return ACCOUNT
+
+    monkeypatch.setattr(plugin, "read_google_cookies", snapshot)
+    monkeypatch.setattr(plugin, "check_google_account", check)
+    process = SimpleNamespace(poll=lambda: None)
+    assert (
+        plugin._wait_for_verified_session(process, tmp_path, ACCOUNT.email, deadline=20) == ACCOUNT
+    )
+    assert requests == [("notebooklm.google.com", 0), ("notebook.google.com", 5)]
+
+
 @pytest.mark.parametrize(
     ("exit_code", "message"),
     [(None, "timed out before a session"), (0, "Firefox closed before"), (-9, "exit code -9")],

@@ -130,46 +130,56 @@ def _wait_for_verified_session(
     deadline: float,
 ) -> VerifiedAccount:
     """Check the session while Firefox has the temporary profile open."""
-    last_checked = None
+    last_checked: dict[str, bytes] = {}
     next_probe = time.monotonic()
-    network_retry = False
+    retry_host = None
+    final_rows = None
     while (now := time.monotonic()) < deadline:
         exit_code = process.poll()
         if exit_code not in (None, 0):
             raise SetupError(f"Firefox stopped during sign-in (exit code {exit_code}).")
-        try:
-            rows = read_google_cookies(profile_dir, deadline=min(now + 2, deadline))
-        except TimeoutError:
-            rows = []
-        host = next((host for host in HOSTS if has_session_candidate(rows, host)), None)
-        if host is not None:
-            fingerprint = _cookie_fingerprint(rows)
-            if fingerprint != last_checked or network_retry:
-                now = time.monotonic()
-                if exit_code == 0 and now < next_probe < deadline:
-                    time.sleep(next_probe - now)
-                    now = time.monotonic()
-                if next_probe <= now < deadline:
-                    if last_checked is None:
-                        print("Checking the Automation session with Google.", flush=True)
-                    last_checked = fingerprint
-                    next_probe = now + _PROBE_INTERVAL
-                    try:
-                        return check_google_account(rows, expected_email, host, deadline=deadline)
-                    except SignInRequired:
-                        network_retry = False
-                    except AccountCheckUnavailable:
-                        if network_retry or exit_code == 0:
-                            raise
-                        network_retry = True
-                        next_probe = time.monotonic() + _NETWORK_RETRY_DELAY
-                        print("The account check failed. Trying again in 10 seconds.", flush=True)
-        if exit_code == 0:
+        rows = final_rows
+        if rows is None:
+            try:
+                rows = read_google_cookies(
+                    profile_dir, deadline=min(now + 2, deadline), allow_locked_snapshot=True
+                )
+            except TimeoutError:
+                rows = []
+            if exit_code == 0:
+                final_rows = rows
+        fingerprint = _cookie_fingerprint(rows)
+        candidates = [host for host in HOSTS if has_session_candidate(rows, host)]
+        host = (
+            retry_host
+            if retry_host in candidates
+            else next((host for host in candidates if last_checked.get(host) != fingerprint), None)
+        )
+        now = time.monotonic()
+        if host is not None and next_probe <= now < deadline:
+            if not last_checked:
+                print("Checking the Automation session with Google.", flush=True)
+            last_checked[host] = fingerprint
+            next_probe = now + _PROBE_INTERVAL
+            is_retry = host == retry_host
+            retry_host = None
+            try:
+                return check_google_account(rows, expected_email, host, deadline=deadline)
+            except SignInRequired:
+                # The same session can work at the other approved Notebook address.
+                pass
+            except AccountCheckUnavailable:
+                if is_retry or exit_code == 0:
+                    raise
+                retry_host = host
+                next_probe = time.monotonic() + _NETWORK_RETRY_DELAY
+                print("The account check failed. Trying again in 10 seconds.", flush=True)
+        if exit_code == 0 and host is None:
             raise SetupError("Firefox closed before Google confirmed the Automation account.")
         remaining = deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(1, remaining))
-    if last_checked is None:
+    if not last_checked:
         raise SetupError("Firefox sign-in timed out before a session was available.")
     raise SetupError(
         "Sign-in timed out while waiting for Google to confirm the Automation account."
