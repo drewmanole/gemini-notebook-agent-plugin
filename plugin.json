@@ -1,0 +1,19 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "gemini-notebook-automation",
+  "version": "2026.12.1-beta",
+  "description": "Use a protected Automation account to work with Gemini Notebook from Codex.",
+  "repository": "https://github.com/drewmanole/gemini-notebook-mcp-cli",
+  "license": "MIT",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Gemini Notebook Automation",
+        "shortDescription": "Use Gemini Notebook with a dedicated Automation account.",
+        "longDescription": "Import and compare sources, ask cited questions, and manage Studio artifacts in Gemini Notebook.",
+        "category": "Productivity",
+        "capabilities": ["Read", "Write"]
+      }
+    }
+  }
+}

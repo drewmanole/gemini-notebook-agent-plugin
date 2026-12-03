@@ -160,12 +160,14 @@ def extract_cookies_via_firefox(
     login_timeout: int = 300,
     profile_name: str = "default",
     clear_profile: bool = False,
+    profile_dir: Path | None = None,
+    wait_for_close: bool = False,
 ) -> dict[str, Any]:
     """Launch normal Firefox and capture Google cookies from its isolated profile."""
     from notebooklm_tools.core.auth import validate_cookies
 
     firefox_path = ensure_firefox_available()
-    profile_dir = get_firefox_profile_dir(profile_name)
+    profile_dir = profile_dir if profile_dir is not None else get_firefox_profile_dir(profile_name)
     if clear_profile and profile_dir.exists():
         shutil.rmtree(profile_dir)
         profile_dir = get_firefox_profile_dir(profile_name)
@@ -174,14 +176,24 @@ def extract_cookies_via_firefox(
     try:
         if wait_for_login:
             process = _launch_firefox(firefox_path, profile_dir)
-            cookies = _wait_for_google_cookies(profile_dir, login_timeout)
+            if wait_for_close:
+                try:
+                    process.wait(timeout=login_timeout)
+                except subprocess.TimeoutExpired:
+                    raise AuthenticationError(
+                        message="Firefox sign-in timed out",
+                        hint="Quit the separate Firefox window after Notebook opens.",
+                    ) from None
+                cookies = _read_google_cookies(profile_dir)
+            else:
+                cookies = _wait_for_google_cookies(profile_dir, login_timeout)
         else:
             cookies = _read_google_cookies(profile_dir)
-            if not validate_cookies(cookies):
-                raise AuthenticationError(
-                    message="Firefox profile is not signed in",
-                    hint="Run 'nlm login' interactively to sign in to Gemini Notebook.",
-                )
+        if not validate_cookies(cookies):
+            raise AuthenticationError(
+                message="Firefox profile is not signed in",
+                hint="Sign in to Gemini Notebook in the Firefox window.",
+            )
         return {
             "cookies": cookies,
             "csrf_token": "",

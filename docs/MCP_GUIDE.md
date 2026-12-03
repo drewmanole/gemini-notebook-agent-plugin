@@ -1,6 +1,6 @@
 # MCP Guide
 
-Complete reference for the Gemini Notebook (formerly Google NotebookLM) MCP server — **55 tools** for AI assistants.
+Reference for the Gemini Notebook MCP server.
 
 ## Installation
 
@@ -96,6 +96,28 @@ source_add(
     wait_timeout=120.0        # seconds to wait
 )
 ```
+
+### Recorded source operations
+
+The [local Codex plugin](CODEX_PLUGIN.md) records source additions in a local
+journal. Supply a UUID in `source_add(operation_id=...)` so that you can look
+up the receipt after a timeout or restart. Use the same UUID, notebook, and
+source parameters to get the saved receipt without sending the source again.
+For multiple sources with separate IDs, use `library_import`.
+
+| Tool | Description |
+|------|-------------|
+| `library_compare` | Compare source IDs, URLs, or filenames with the notebook. |
+| `library_import` | Import selected PDF, text, and URL sources and return one receipt per item. |
+| `operations_get` | Read the saved receipt for a source operation. |
+| `operations_list` | List recent receipts for the selected notebook and profile. |
+| `operations_reconcile` | Read the current notebook inventory and look for the recorded source ID. |
+
+An import stops at the first unconfirmed write. Its response contains the
+receipts for earlier items and marks unsent items as `not_attempted`. Reuse
+operation IDs to identify earlier items. Submit remaining items separately
+after reviewing the unconfirmed result. A source entry can exist before a
+file is ready. Check its processing status before using the source.
 
 ### Querying (4 tools)
 
@@ -466,7 +488,7 @@ pipeline(action="run", notebook_id="abc", pipeline_name="ingest-and-podcast", in
 
 ## Context Window Tips
 
-This MCP has **55 tools** which consume context. Best practices:
+MCP tool descriptions consume context.
 
 - **Disable when not using**: In Claude Code, use `@gemini-notebook-mcp` to toggle
 - **Hide tools you don't need**: See [Selective tool exposure](#selective-tool-exposure) below to expose only a subset

@@ -55,6 +55,9 @@ Real workflows, start to finish. The newest videos are first, then the demo that
 
 ## ⚡ Quick Start
 
+For the local Codex plugin with its own Automation profile, see
+[Gemini Notebook Automation for Codex](docs/CODEX_PLUGIN.md).
+
 Three commands take you from nothing to a connected AI assistant:
 
 1. Install (gives you `nlm` and the MCP server):

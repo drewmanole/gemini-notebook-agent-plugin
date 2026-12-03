@@ -2,7 +2,7 @@
 
 from ...services import ServiceError, ValidationError
 from ...services import sources as sources_service
-from ._utils import ResultDict, coerce_list, error_result, get_client, logged_tool
+from ._utils import ResultDict, coerce_list, error_result, get_client, logged_tool, unlogged_tool
 
 
 def _normalize_source_validation_error(message: str) -> str:
@@ -12,7 +12,7 @@ def _normalize_source_validation_error(message: str) -> str:
     return message
 
 
-@logged_tool()
+@unlogged_tool()
 def source_add(
     notebook_id: str,
     source_type: str,
@@ -25,6 +25,7 @@ def source_add(
     doc_type: str = "doc",
     wait: bool = False,
     wait_timeout: float = 120.0,
+    operation_id: str | None = None,
 ) -> ResultDict:
     """Add a source to a notebook. Unified tool for all source types.
 
@@ -53,6 +54,8 @@ def source_add(
         doc_type: Drive doc type: doc|slides|sheets|pdf (for source_type=drive)
         wait: If True, wait for source processing to complete before returning
         wait_timeout: Max seconds to wait if wait=True (default 120)
+        operation_id: UUID to use again when you check or repeat a single add.
+            Use library_import for a batch with separate operation IDs.
 
     Example:
         source_add(notebook_id="abc", source_type="url", url="https://example.com")
@@ -69,6 +72,8 @@ def source_add(
 
         # Bulk URL add: when urls list is provided
         if coerced_urls and source_type == "url":
+            if operation_id is not None:
+                return error_result("Use library_import with one operation ID for each URL.")
             bulk_result = sources_service.add_sources(
                 client,
                 notebook_id,
@@ -76,7 +81,32 @@ def source_add(
                 wait=wait,
                 wait_timeout=wait_timeout,
             )
+            if "receipts" in bulk_result and bulk_result["added_count"] != len(coerced_urls):
+                return {"status": "error", "ready": False, **bulk_result}
             return {"status": "success", "ready": wait, **bulk_result}
+
+        if operation_id is not None or sources_service.guarded_plugin():
+            receipt, result, ready = sources_service.add_source_recorded(
+                client,
+                notebook_id,
+                source_type,
+                operation_id=operation_id,
+                url=url,
+                text=text,
+                title=title,
+                file_path=file_path,
+                document_id=document_id,
+                doc_type=doc_type,
+                wait=wait,
+                wait_timeout=wait_timeout,
+            )
+            if result is None:
+                return {
+                    "status": "error",
+                    "receipt": receipt,
+                    "hint": "Use operations_get or operations_reconcile before a new write.",
+                }
+            return {"status": "success", "ready": ready, **result, "receipt": receipt}
 
         # Single source add (existing behavior)
         single_result = sources_service.add_source(

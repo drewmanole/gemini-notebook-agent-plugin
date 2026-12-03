@@ -1,0 +1,20 @@
+{
+  "name": "gemini-notebook-automation-local",
+  "interface": {
+    "displayName": "Gemini Notebook Automation Local"
+  },
+  "plugins": [
+    {
+      "name": "gemini-notebook-automation",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

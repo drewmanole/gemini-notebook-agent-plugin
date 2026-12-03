@@ -1,0 +1,24 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "gemini-notebook-automation": {
+      "type": "stdio",
+      "command": "uv",
+      "args": [
+        "--no-config",
+        "run",
+        "--isolated",
+        "--frozen",
+        "--no-dev",
+        "--project",
+        "${PLUGIN_ROOT}",
+        "python",
+        "-I",
+        "-m",
+        "notebooklm_tools.plugin",
+        "serve"
+      ],
+      "cwd": "${PLUGIN_ROOT}"
+    }
+  }
+}

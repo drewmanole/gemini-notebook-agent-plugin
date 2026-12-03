@@ -6,6 +6,7 @@ import urllib.parse
 from http.cookies import SimpleCookie
 
 from notebooklm_tools.services.errors import AuthenticationError, CredentialStoreError
+from notebooklm_tools.utils.config import CODEX_PLUGIN_PROFILE_ENV
 
 from ._utils import (
     ESSENTIAL_COOKIES,
@@ -27,6 +28,15 @@ def refresh_auth(profile: str | None = None) -> ResultDict:
 
     Returns status indicating if tokens were refreshed successfully.
     """
+
+    plugin_profile = os.environ.get(CODEX_PLUGIN_PROFILE_ENV)
+    if plugin_profile and profile not in (None, plugin_profile):
+        return error_result("The Codex plugin uses only its Automation profile.")
+    login_hint = (
+        "Run the Codex plugin login command in a local terminal."
+        if plugin_profile
+        else "Run 'nlm login' in a local terminal."
+    )
 
     def reload_active_client() -> None:
         from notebooklm_tools.utils.config import get_config
@@ -118,8 +128,7 @@ def refresh_auth(profile: str | None = None) -> ResultDict:
                     else "the saved browser profile could not refresh it automatically"
                 )
             return error_result(
-                f"Cached auth is no longer valid and {reason_text}. "
-                "Run `nlm login` in a terminal to re-authenticate.",
+                f"Cached auth is no longer valid and {reason_text}. " + login_hint,
                 status="expired",
                 reason=status,
                 details=detail,
@@ -128,7 +137,7 @@ def refresh_auth(profile: str | None = None) -> ResultDict:
 
         return {
             "status": "error",
-            "error": "No cached tokens found. Run 'nlm login' to authenticate.",
+            "error": "No cached tokens found. " + login_hint,
         }
     except CredentialStoreError as exc:
         return error_result(
@@ -163,6 +172,9 @@ def save_auth_tokens(
         request_body: Optional - contains CSRF if extracting manually
         request_url: Optional - contains session ID if extracting manually
     """
+    if os.environ.get(CODEX_PLUGIN_PROFILE_ENV):
+        return error_result("Use the Codex plugin login command in a local terminal.")
+
     try:
         from notebooklm_tools.services.auth import (
             AuthTokens,

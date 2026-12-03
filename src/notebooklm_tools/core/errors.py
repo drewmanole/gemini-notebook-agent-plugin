@@ -186,3 +186,15 @@ class KickoffOutcomeUnknownError(NotebookLMError):
     Raised when the kickoff response was lost (timeout, 5xx, transport error)
     or malformed. Callers must re-read status instead of re-sending.
     """
+
+
+class SourceMutationUnconfirmed(NotebookLMError):
+    """Keep the stage and any known ID when a source write cannot be confirmed."""
+
+    def __init__(self, stage: str, source_id: str | None = None):
+        self.stage = stage
+        self.source_id = source_id
+        super().__init__(
+            f"The source write result is unknown at {stage}.",
+            hint="Check the operation receipt and source status before retrying.",
+        )

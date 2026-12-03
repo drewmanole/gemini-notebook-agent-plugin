@@ -3,12 +3,14 @@
 import os
 import time
 import urllib.parse
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, NotRequired
+from uuid import UUID, uuid4
 
 from ..core.client import NotebookLMClient
-from ..core.exceptions import SourceProcessingError
+from ..core.exceptions import FileValidationError, SourceProcessingError
 from ._compat import TypedDict
 from .errors import ServiceError, ValidationError
 
@@ -114,6 +116,22 @@ class BulkAddResult(TypedDict):
 
     results: list[AddSourceResult]
     added_count: int
+    receipts: NotRequired[list[dict[str, Any]]]
+
+
+class SourceOperationError(ServiceError):
+    """Report an unconfirmed source operation with its receipt."""
+
+    def __init__(self, receipt):
+        super().__init__(
+            "The source operation is unconfirmed. Check its receipt before a new write."
+        )
+        self.receipt = receipt
+
+
+def guarded_plugin() -> bool:
+    """Use the protected source workflow in the local Codex plugin."""
+    return bool(os.environ.get("NOTEBOOKLM_CODEX_PLUGIN_PROFILE"))
 
 
 def validate_source_type(source_type: str) -> None:
@@ -146,6 +164,49 @@ def add_source(
     wait: bool = False,
     wait_timeout: float = 120.0,
 ) -> AddSourceResult:
+    """Add one source through the active workflow."""
+    options = {
+        "url": url,
+        "text": text,
+        "title": title,
+        "file_path": file_path,
+        "document_id": document_id,
+        "doc_type": doc_type,
+    }
+    if guarded_plugin():
+        receipt, result, _ = add_source_recorded(
+            client,
+            notebook_id,
+            source_type,
+            wait=wait,
+            wait_timeout=wait_timeout,
+            **options,
+        )
+        if result is None:
+            raise SourceOperationError(receipt)
+        return result
+    return _send_source(
+        client, notebook_id, source_type, wait=wait, wait_timeout=wait_timeout, **options
+    )
+
+
+def _send_source(
+    client: NotebookLMClient,
+    notebook_id: str,
+    source_type: str,
+    *,
+    url: str | None = None,
+    text: str | None = None,
+    title: str | None = None,
+    file_path: str | None = None,
+    document_id: str | None = None,
+    doc_type: str = "doc",
+    wait: bool = False,
+    wait_timeout: float = 120.0,
+    strict: bool = False,
+    on_registered: Callable[[str], None] | None = None,
+    expected_sha256: str | None = None,
+) -> AddSourceResult:
     """Add a source to a notebook.
 
     Centralizes validation and routing for all source types.
@@ -171,6 +232,7 @@ def add_source(
         ServiceError: If the add operation fails
     """
     validate_source_type(source_type)
+    write_options = {"strict": True} if strict else {}
 
     try:
         if source_type == "url":
@@ -182,7 +244,9 @@ def add_source(
                     f"URL scheme '{parsed.scheme}' is not allowed. "
                     f"Only http:// and https:// URLs are supported."
                 )
-            result = client.add_url_source(notebook_id, url, wait=wait, wait_timeout=wait_timeout)
+            result = client.add_url_source(
+                notebook_id, url, wait=wait, wait_timeout=wait_timeout, **write_options
+            )
             return _extract_result(result, "url", url)
 
         elif source_type == "text":
@@ -195,6 +259,7 @@ def add_source(
                 effective_title,
                 wait=wait,
                 wait_timeout=wait_timeout,
+                **write_options,
             )
             return _extract_result(result, "text", effective_title)
 
@@ -210,6 +275,7 @@ def add_source(
                 mime_type,
                 wait=wait,
                 wait_timeout=wait_timeout,
+                **write_options,
             )
             return _extract_result(result, "drive", effective_title)
 
@@ -224,8 +290,14 @@ def add_source(
             # propagates. Force wait=True in that case so the source is ready
             # when rename fires.
             effective_wait = wait or bool(title)
+            if strict:
+                write_options.update(on_registered=on_registered, expected_sha256=expected_sha256)
             result = client.add_file(
-                notebook_id, file_path, wait=effective_wait, wait_timeout=wait_timeout
+                notebook_id,
+                file_path,
+                wait=effective_wait,
+                wait_timeout=wait_timeout,
+                **write_options,
             )
             fallback_title = str(file_path).split("/")[-1]
             # `client.add_file` doesn't accept a title parameter (the NotebookLM
@@ -249,12 +321,16 @@ def add_source(
     except (ValidationError, ServiceError):
         raise
     except SourceProcessingError as e:
+        if strict:
+            raise
         raise ServiceError(
             e.message,
             user_message=e.message,
             hint=e.hint,
         ) from e
     except Exception as e:
+        if strict:
+            raise
         if source_type == "file" and file_path:
             user_message = f"Could not add file source: {e}"
             hint = (
@@ -276,6 +352,141 @@ def add_source(
 
     # Should never reach here due to validate_source_type above
     raise ServiceError(f"Unexpected source type: {source_type}")
+
+
+def source_operation_context(client: NotebookLMClient, notebook_id: str):
+    """Return the journal and scope for the selected saved account and notebook."""
+    from ..utils.config import get_storage_dir
+    from .profiles import get_active_profile, list_profiles
+    from .source_journal import SourceJournal, SourceScope
+
+    try:
+        notebook_id = str(UUID(notebook_id))
+    except (TypeError, ValueError, AttributeError):
+        raise ValidationError("Enter an exact notebook ID or use a saved alias.") from None
+    active = get_active_profile()
+    profile = getattr(client, "_profile_name", None)
+    if not profile or profile != active["profile"] or active["source"] == "env cookies":
+        raise ServiceError("Select a saved Google profile for recorded source operations.")
+    account = next((row["email"] for row in list_profiles() if row["name"] == profile), None)
+    if not isinstance(account, str) or not account.strip():
+        raise ServiceError("Confirm the Google account for the selected profile.")
+    path = get_storage_dir() / "source-operations" / "journal.sqlite3"
+    return SourceJournal(path), SourceScope(profile, account, notebook_id)
+
+
+def source_catalogue(client: NotebookLMClient, notebook_id: str):
+    """Read the source inventory and verify the returned notebook ID."""
+    try:
+        sources = client.get_notebook_sources_with_types(notebook_id, verify_inventory=True)
+    except Exception:
+        raise ServiceError(
+            "Cannot verify the source inventory for the selected notebook."
+        ) from None
+    return [
+        {
+            "id": source["id"],
+            "title": source["title"],
+            "url": source["url"],
+            "processing_status": source["status"],
+        }
+        for source in sources
+    ]
+
+
+def send_prepared_source(
+    client, notebook_id, options, checkpoint, *, wait=False, wait_timeout=120.0
+):
+    """Send a journaled source request once and keep its source ID when known."""
+    from ..core.errors import SourceMutationUnconfirmed
+    from .source_journal import SourceWriteUncertain
+
+    try:
+        return _send_source(
+            client,
+            notebook_id,
+            **options,
+            strict=True,
+            on_registered=checkpoint,
+            wait=wait,
+            wait_timeout=wait_timeout,
+        )
+    except SourceMutationUnconfirmed as error:
+        raise SourceWriteUncertain(error.stage, error.source_id) from None
+    except SourceProcessingError as error:
+        raise SourceWriteUncertain("wait_ready", error.source_id) from None
+    except (ValidationError, FileValidationError):
+        raise SourceWriteUncertain("input") from None
+    except Exception:
+        raise SourceWriteUncertain("source_add") from None
+
+
+def add_source_recorded(
+    client,
+    notebook_id,
+    source_type,
+    *,
+    operation_id=None,
+    wait=False,
+    wait_timeout=120.0,
+    **fields,
+):
+    """Save a receipt before sending a single source request."""
+    from .source_library import prepare_source
+
+    validate_source_type(source_type)
+    identifier = str(uuid4()) if operation_id is None else operation_id
+    fields = {key: value for key, value in fields.items() if value is not None}
+    if fields.get("file_path"):
+        _validate_file_path_allowlist(fields["file_path"])
+    if source_type != "drive":
+        fields.pop("doc_type", None)
+    options, fingerprint = prepare_source(
+        {"source_type": source_type, "operation_id": identifier, **fields}
+    )
+    journal, scope = source_operation_context(client, notebook_id)
+    result = None
+
+    def send(checkpoint):
+        nonlocal result
+        result = send_prepared_source(
+            client,
+            scope.notebook_id,
+            options,
+            checkpoint,
+            wait=wait,
+            wait_timeout=wait_timeout,
+        )
+        return result
+
+    saved = journal.run(scope, identifier, fingerprint, send)
+    if saved["outcome"] != "ok":
+        return saved, None, False
+    ready = result is not None and wait
+    if result is None:
+        result = {
+            "source_type": source_type,
+            "source_id": saved["result"]["source_id"],
+            "title": fields.get("title")
+            or fields.get("url")
+            or Path(fields.get("file_path", "")).name,
+        }
+    return saved, result, ready
+
+
+def import_source_catalogue(client, notebook_id, items):
+    """Import the selected items with a durable receipt for each item."""
+    from .source_library import import_catalogue
+
+    journal, scope = source_operation_context(client, notebook_id)
+    return import_catalogue(
+        journal,
+        scope,
+        items,
+        lambda options, checkpoint: send_prepared_source(
+            client, scope.notebook_id, options, checkpoint
+        ),
+    )
 
 
 def _extract_result(
@@ -337,6 +548,24 @@ def add_sources(
     for src in sources:
         st = src.get("source_type", "")
         validate_source_type(st)
+
+    if guarded_plugin():
+        keys = ("url", "text", "title", "file_path", "document_id", "doc_type")
+        receipts, recorded = [], []
+        for source in sources:
+            saved, result, _ = add_source_recorded(
+                client,
+                notebook_id,
+                source["source_type"],
+                wait=wait,
+                wait_timeout=wait_timeout,
+                **{key: source[key] for key in keys if key in source},
+            )
+            receipts.append(saved)
+            if result is None:
+                break
+            recorded.append(result)
+        return {"results": recorded, "added_count": len(recorded), "receipts": receipts}
 
     # Separate URL sources for batching vs others for individual adds
     url_sources = [s for s in sources if s.get("source_type") == "url"]

@@ -1003,6 +1003,7 @@ class BaseClient:
         _server_retry: int = 0,
         *,
         retry_server_errors: bool = True,
+        single_attempt: bool = False,
     ) -> Any:
         """Execute an RPC call and return the extracted result.
 
@@ -1014,9 +1015,14 @@ class BaseClient:
         Ambiguous server responses are replayed only for explicitly allowlisted
         read-only RPCs; mutation and unknown RPC IDs fail closed even when
         retry_server_errors=True. Connection-not-established retries remain safe.
+
+        Use single_attempt for a journaled write. It sends one direct HTTP
+        request and leaves recovery to the caller.
         """
-        retry_server_errors = retry_server_errors and rpc_id in _REPLAY_SAFE_READ_RPCS
-        if self._cdp_rpc_transport_enabled():
+        retry_server_errors = (
+            retry_server_errors and not single_attempt and rpc_id in _REPLAY_SAFE_READ_RPCS
+        )
+        if not single_attempt and self._cdp_rpc_transport_enabled():
             return self._call_rpc_via_cdp(
                 rpc_id,
                 params,
@@ -1041,10 +1047,12 @@ class BaseClient:
             )
 
         try:
+            options: dict[str, Any] = {}
             if timeout:
-                response = client.post(url, content=body, timeout=timeout)
-            else:
-                response = client.post(url, content=body)
+                options["timeout"] = timeout
+            if single_attempt:
+                options["follow_redirects"] = False
+            response = client.post(url, content=body, **options)
 
             # Preserve status and size for diagnosis, never authenticated body.
             if logger.isEnabledFor(logging.DEBUG):
@@ -1066,6 +1074,8 @@ class BaseClient:
             return result
 
         except httpx.HTTPStatusError as e:
+            if single_attempt:
+                raise
             # Retry on transient server errors (5xx, 429) with exponential backoff.
             # Rate limits have a separate ceiling so external schedulers can own
             # retry policy without disabling safe connection or 5xx retries.
@@ -1109,6 +1119,8 @@ class BaseClient:
             pass
 
         except RETRYABLE_CONNECT_ERRORS as e:
+            if single_attempt:
+                raise
             # Connection never established → the server never received the
             # request, so retrying is always safe (even for mutating RPCs).
             # Read/write timeouts are intentionally excluded; see
@@ -1167,6 +1179,8 @@ class BaseClient:
             raise
 
         except AuthenticationError:
+            if single_attempt:
+                raise
             # RPC Error 16 - fall through to auth recovery below
             pass
 
