@@ -24,8 +24,9 @@ from ._utils import (
 def refresh_auth(profile: str | None = None) -> ResultDict:
     """Reload auth for the requested profile without switching the active account.
 
-    Call this after running `nlm login` to pick up new tokens,
-    or attempt headless recovery with the profile's saved browser.
+    For the plugin, call this after you run the plugin login command.
+    For other installations, call this after `nlm login` or to attempt headless
+    recovery with the profile's saved browser.
     An explicit profile does not switch the MCP server's active account.
 
     Returns status indicating if tokens were refreshed successfully.
@@ -33,7 +34,7 @@ def refresh_auth(profile: str | None = None) -> ResultDict:
 
     plugin_profile = os.environ.get(CODEX_PLUGIN_PROFILE_ENV)
     if plugin_profile and profile not in (None, plugin_profile):
-        return error_result("The Codex plugin uses only its Automation profile.")
+        return error_result("The plugin uses only its protected profile.")
     if plugin_profile:
         try:
             get_plugin_client(plugin_profile, refresh=True)
@@ -44,10 +45,8 @@ def refresh_auth(profile: str | None = None) -> ResultDict:
                 "Could not read the protected profile. Check the operating system key store."
             )
         except Exception:
-            return error_result(
-                "Could not verify the protected profile. Check the Automation setup."
-            )
-        return {"status": "success", "message": "The Automation account passed the account check."}
+            return error_result("Could not verify the protected profile. Check the plugin setup.")
+        return {"status": "success", "message": "Google confirmed the selected account."}
     login_hint = "Run 'nlm login' in a local terminal."
 
     def reload_active_client() -> None:

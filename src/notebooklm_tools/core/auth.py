@@ -591,7 +591,7 @@ class AuthManager:
 
         plugin_profile = os.environ.get(CODEX_PLUGIN_PROFILE_ENV)
         if plugin_profile and self.profile_name != plugin_profile:
-            raise AuthenticationError(message="The Codex plugin uses only its Automation profile.")
+            raise AuthenticationError(message="The plugin uses only its protected profile.")
 
         require_protected = require_protected or bool(plugin_profile)
         if not require_protected and self._profile is not None and not force_reload:
@@ -610,7 +610,7 @@ class AuthManager:
                 or (self.profile_dir / "auth.json").exists()
                 or read_operation_marker(self.profile_name) is not None
             ):
-                raise AuthenticationError(message="The Automation profile requires Protected Mode.")
+                raise AuthenticationError(message="The plugin profile requires Protected Mode.")
 
         if mode == "protected":
             # If plain cookies.json also exists in protected mode, check for conflict
@@ -725,7 +725,7 @@ class AuthManager:
 
         plugin_profile = os.environ.get(CODEX_PLUGIN_PROFILE_ENV)
         if plugin_profile and self.profile_name != plugin_profile:
-            raise AuthenticationError(message="The Codex plugin uses only its Automation profile.")
+            raise AuthenticationError(message="The plugin uses only its protected profile.")
 
         with get_profile_lock(self.profile_name):
             # Guard: check for account mismatch before overwriting
@@ -769,7 +769,7 @@ class AuthManager:
                 or self.cookies_file.exists()
                 or (self.profile_dir / "auth.json").exists()
             ):
-                raise AuthenticationError(message="The Automation profile requires Protected Mode.")
+                raise AuthenticationError(message="The plugin profile requires Protected Mode.")
 
             if mode == "protected":
                 # Strip secrets from preserved metadata

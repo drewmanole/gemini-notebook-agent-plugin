@@ -1,0 +1,11 @@
+file	url	sha256
+assets/gemini-notebook-logo.svg	https://notebook.google/_/static/branding/v6/light_mode/favicon/pwa-icon.svg	0084154fc1ed225c989915b15b5439357cf29ca312c3dc5fbf9346ea506a6db3
+assets/gemini-notebook-logo-dark.png	https://notebook.google/_/static/branding/v6/dark_mode/favicon/apple-touch-icon.png	9b062f31e8f2c8795c0630aecfb2a63aede832b5cb253649b55d3a8e021dfbaa
+assets/gemini-notebook-symbol.svg	https://notebook.google/_/static/branding/v6/light_mode/favicon/favicon.svg	0e369abeda7894c1d9762e9ae709c07d9007574ecc439fff95c675f9a7adf563
+assets/originals/web/pwa-512.png	https://notebook.google/_/static/branding/v6/light_mode/favicon/pwa-icon.png	d9ad8a1413402b7ddad53e735ed0172ec0b5d2e45c9f2eec8e7970f626650fd8
+assets/originals/web/apple-touch-light-180.png	https://notebook.google/_/static/branding/v6/light_mode/favicon/apple-touch-icon.png	104fc04acd259b3e55dcfadfae7ac0c64b4171410cfc510798a03d1223913437
+assets/originals/web/favicon-32.png	https://notebook.google/_/static/branding/v6/light_mode/favicon/favicon-32x32.png	a1c490e671cedc1788db48f392401b1450457404ae172125225fa23cdeee0991
+assets/originals/web/favicon-16.png	https://notebook.google/_/static/branding/v6/light_mode/favicon/favicon-16x16.png	41fdfc00ff90995c751e626ba96d780a1892bace6b11cc3a811d2c07435557ac
+assets/originals/mobile/google-play-512.png	https://play-lh.googleusercontent.com/gQAp2_D_utKEdDI4Nr6_We5DAl2y7kPzoBKo8IE36rSDZyM_R5emL_t9zG4wHop8iMbFHzDVMlYKNTNSnzPCVw=s0	de7d3ed96ff6dedcfcb2643460b453b83379035a45b821c24e64b70630cb8b8c
+assets/originals/mobile/app-store-512.jpg	https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/29/9e/16/299e1606-fdfa-4de6-eb7f-3405261553c8/gemini_notebook_ios-0-0-1x_U007epad-0-0-0-1-0-0-0-0-85-220.png/512x512bb.jpg	451085c2a0c9d287b26443632425af8207ad7287d8482aa028a55f5e3bbbf198
+assets/originals/wordmark/gemini-notebook.svg	https://upload.wikimedia.org/wikipedia/commons/6/69/Gemini_Notebook_logo.svg	50785513aac5bf404b8a98007f06c83b0f52102d5fe49ceefa2d1cb72690671d

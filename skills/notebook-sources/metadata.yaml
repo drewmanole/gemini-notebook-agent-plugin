@@ -1,5 +1,5 @@
 schema_version: 1
-version: "2026.12.2-beta"
+version: "2026.12.3-beta"
 skill-dependencies: []
 sources:
   - kind: "repository"

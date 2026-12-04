@@ -1,7 +1,7 @@
 {
   "name": "gemini-notebook-automation-local",
   "interface": {
-    "displayName": "Gemini Notebook Automation Local"
+    "displayName": "Gemini Notebook Agent Plugin Local"
   },
   "plugins": [
     {

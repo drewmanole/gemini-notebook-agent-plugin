@@ -312,7 +312,7 @@ def get_plugin_client(profile_name: str, *, refresh: bool = False) -> NotebookLM
         email = _plugin_email
         if email is None:
             raise PluginSetupError(
-                "The plugin has no verified Automation account. Restart the MCP server."
+                "The plugin has no verified Google account. Restart the MCP server."
             )
         revision = protected_revision(profile_name)
         if not refresh and _client is not None and revision and _client._auth_revision == revision:
@@ -323,7 +323,7 @@ def get_plugin_client(profile_name: str, *, refresh: bool = False) -> NotebookLM
     with _client_lock:
         if not account.revision or protected_revision(profile_name) != account.revision:
             raise PluginSetupError(
-                "The Automation profile changed during the account check. Try again."
+                "The protected profile changed during the account check. Try again."
             )
         if _client is None or _client._auth_revision != account.revision:
             _client = _new_plugin_client(profile_name, account)

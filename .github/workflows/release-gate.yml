@@ -41,7 +41,26 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
+      - name: Check the plugin release version
+        if: ${{ github.repository == 'drewmanole/gemini-notebook-agent-plugin' }}
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          manifest = json.loads(Path("plugin.json").read_text(encoding="utf-8"))
+          expected_tag = f"v{manifest['version']}"
+          release_tag = os.environ["RELEASE_TAG"]
+          if release_tag != expected_tag:
+              raise SystemExit(f"Release tag {release_tag!r} must match {expected_tag!r} from plugin.json.")
+          print(f"Release tag {release_tag!r} matches plugin.json.")
+          PY
+
       - name: Check all version strings match
+        if: ${{ github.repository != 'drewmanole/gemini-notebook-agent-plugin' }}
         run: |
           set -euo pipefail
 

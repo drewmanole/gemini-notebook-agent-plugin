@@ -12,6 +12,8 @@ from ._utils import ResultDict, error_result, logged_tool
 def profile(action: str = "list", name: str = "", make_default: bool = False) -> ResultDict:
     """List saved Google accounts (profiles) and choose which one to use.
 
+    The plugin uses the protected profile that you set up during sign-in.
+
     Args:
         action: list (default) | status | switch
             - list: every saved profile with email, storage mode, and which is active
@@ -26,7 +28,7 @@ def profile(action: str = "list", name: str = "", make_default: bool = False) ->
     """
     plugin_profile = os.environ.get(CODEX_PLUGIN_PROFILE_ENV)
     if plugin_profile and (action == "switch" or (name and name != plugin_profile)):
-        return error_result("The Codex plugin uses only its Automation profile.")
+        return error_result("The plugin uses only its protected profile.")
 
     try:
         if action == "list":

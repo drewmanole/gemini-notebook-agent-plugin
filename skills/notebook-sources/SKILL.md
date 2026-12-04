@@ -1,6 +1,6 @@
 ---
 name: notebook-sources
-description: Read sources, compare a list of materials, import files, text, or links, or check the result of a Gemini Notebook Automation import after an interruption.
+description: Read Gemini Notebook sources, compare a list of materials, import files, text, or links, or check an import after an interruption.
 ---
 
 # Notebook Sources

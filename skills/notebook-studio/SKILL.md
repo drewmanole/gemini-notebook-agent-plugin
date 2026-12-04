@@ -1,6 +1,6 @@
 ---
 name: notebook-studio
-description: Create or check Gemini Notebook Automation Studio artifacts, or download a completed audio overview, slide deck, report, quiz, video, or other Studio artifact.
+description: Create, check, or download Studio artifacts in Gemini Notebook, including audio overviews, slides, reports, quizzes, and videos.
 ---
 
 # Notebook Studio

@@ -103,12 +103,10 @@ def _protected_status(*, setup: bool = False) -> bool:
         or status["has_pending_op"]
         or ((status["has_marker"] or status["has_ciphertext"]) and status["mode"] != "protected")
     ):
-        raise SetupError("The Automation profile has an incompatible credential store.")
+        raise SetupError("The protected profile has an incompatible credential store.")
     complete = status["mode"] == "protected" and status["has_marker"] and status["has_ciphertext"]
     if not complete and not setup:
-        raise SetupError(
-            f"Set up the protected Automation profile with {LOGIN_COMMAND} --account EMAIL."
-        )
+        raise SetupError(f"Set up the protected profile with {LOGIN_COMMAND} --account EMAIL.")
     return complete
 
 
@@ -158,7 +156,7 @@ def _wait_for_verified_session(
         now = time.monotonic()
         if host is not None and next_probe <= now < deadline:
             if not last_checked:
-                print("Checking the Automation session with Google.", flush=True)
+                print("Checking the selected account with Google.", flush=True)
             last_checked[host] = fingerprint
             next_probe = now + _PROBE_INTERVAL
             is_retry = host == retry_host
@@ -175,15 +173,13 @@ def _wait_for_verified_session(
                 next_probe = time.monotonic() + _NETWORK_RETRY_DELAY
                 print("The account check failed. Trying again in 10 seconds.", flush=True)
         if exit_code == 0 and host is None:
-            raise SetupError("Firefox closed before Google confirmed the Automation account.")
+            raise SetupError("Firefox closed before Google confirmed the selected account.")
         remaining = deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(1, remaining))
     if not last_checked:
         raise SetupError("Firefox sign-in timed out before a session was available.")
-    raise SetupError(
-        "Sign-in timed out while waiting for Google to confirm the Automation account."
-    )
+    raise SetupError("Sign-in timed out while waiting for Google to confirm the selected account.")
 
 
 def _save_verified_session(
@@ -193,7 +189,7 @@ def _save_verified_session(
     try:
         with get_profile_lock(PROFILE):
             if _protected_status(setup=True) != replacing:
-                raise SetupError("The Automation profile changed during sign-in. Run login again.")
+                raise SetupError("The protected profile changed during sign-in. Run login again.")
             marked = not replacing and not get_storage_status(PROFILE)["has_marker"]
             try:
                 if marked:
@@ -215,11 +211,9 @@ def _save_verified_session(
                         discard_unsaved_profile(PROFILE)
                 raise
     except StaleRevisionError:
-        raise SetupError(
-            "The Automation profile changed during sign-in. Run login again."
-        ) from None
+        raise SetupError("The protected profile changed during sign-in. Run login again.") from None
     except (CredentialStoreError, OSError):
-        raise SetupError("Could not save the protected Automation session.") from None
+        raise SetupError("Could not save the protected Google session.") from None
 
 
 def _login(expected_email: str, firefox_executable: Path | None = None) -> None:
@@ -236,7 +230,7 @@ def _login(expected_email: str, firefox_executable: Path | None = None) -> None:
                 )
             revision = current.revision
             if not revision:
-                raise SetupError("Could not read the revision of the protected Automation profile.")
+                raise SetupError("Could not read the revision of the protected profile.")
     if not keystore_available():
         raise SetupError("Unlock the operating system credential store and try again.")
 
@@ -245,19 +239,20 @@ def _login(expected_email: str, firefox_executable: Path | None = None) -> None:
             profile_dir = Path(temp)
             with open_firefox_profile(profile_dir, firefox_executable) as process:
                 print(
-                    "Sign in to Automation in the separate Firefox window. Keep Firefox open.",
+                    "Sign in to the selected Google account in the separate Firefox window. "
+                    "Keep Firefox open.",
                     flush=True,
                 )
                 verified = _wait_for_verified_session(
                     process, profile_dir, expected_email, deadline=time.monotonic() + _LOGIN_TIMEOUT
                 )
-                print("Google confirmed the Automation account. Saving the session.", flush=True)
+                print("Google confirmed the selected account. Saving the session.", flush=True)
     except SetupError:
         raise
     except AuthenticationError as exc:
         raise SetupError(exc.message) from None
     _save_verified_session(manager, verified, replacing=complete, revision=revision)
-    print("The Automation account is saved in Protected Mode.")
+    print("The plugin saved the Google session in Protected Mode.")
 
 
 def _serve() -> None:
@@ -271,7 +266,7 @@ def _serve() -> None:
     bind_plugin_client(verified)
 
     mcp.instructions = (
-        "Use the dedicated Automation account. Sign in from a local terminal with the plugin "
+        "Use the selected Google account. Sign in from a local terminal with the plugin "
         "login command. Keep credentials out of chat. Use the plugin skills for imports, "
         "cited research, and Studio tasks. Set confirm=true only after the user approves "
         "the exact action."
@@ -280,11 +275,11 @@ def _serve() -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Gemini Notebook Automation for Codex")
+    parser = argparse.ArgumentParser(description="Gemini Notebook Agent Plugin")
     subcommands = parser.add_subparsers(dest="action", required=True)
-    login = subcommands.add_parser("login", help="Set up the Automation account in Protected Mode")
+    login = subcommands.add_parser("login", help="Set up a Google account in Protected Mode")
     login.add_argument(
-        "--account", required=True, help="Google email address for the Automation account"
+        "--account", required=True, help="Email address of the selected Google account"
     )
     login.add_argument("--firefox", type=Path, help="Path to a separate Firefox executable")
     subcommands.add_parser("serve", help="Start the local MCP server")

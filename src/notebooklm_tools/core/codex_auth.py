@@ -1,4 +1,4 @@
-"""Verify the Automation account for the protected Codex plugin."""
+"""Verify the selected Google account for the protected plugin."""
 
 from __future__ import annotations
 
@@ -142,7 +142,7 @@ def _bootstrap(page: str, expected_email: str) -> tuple[str, str, str]:
             raise ValueError
         if data["oPEP7c"].casefold() != expected_email.casefold():
             raise SetupError(
-                "Google returned a different account. Sign in to the Automation account."
+                "Google returned a different account. Sign in to the selected Google account."
             )
         values = [data.get(key) for key in ("SNlM0e", "FdrFJe", "cfb2h")]
         if not all(
@@ -158,9 +158,9 @@ def _bootstrap(page: str, expected_email: str) -> tuple[str, str, str]:
 
 
 def account_email(value: str | None) -> str:
-    """Return the normalized email for the Automation account."""
+    """Return the normalized email for the selected Google account."""
     if value is None or len(value) > 254 or not EMAIL.fullmatch(value) or not value.isprintable():
-        raise SetupError("Enter the Google email address for the Automation account.")
+        raise SetupError("Enter the email address of the selected Google account.")
     return value.casefold()
 
 
@@ -335,7 +335,7 @@ def check_google_account(
                             ) from None
                         if _is_login_redirect(target):
                             raise SignInRequired(
-                                "The saved Google session expired. Sign in to Automation again."
+                                "The saved Google session expired. Sign in to the selected account again."
                             )
                         if not _notebook_origin(target) or target.path != "/":
                             raise SetupError("Google returned an unexpected Notebook redirect.")
@@ -345,7 +345,7 @@ def check_google_account(
                         raise SetupError("Google limited the account check. Try again later.")
                     if response.status_code == 401:
                         raise SignInRequired(
-                            "Google rejected the saved session. Sign in to Automation again."
+                            "Google rejected the saved session. Sign in to the selected account again."
                         )
                     if response.status_code != 200:
                         error = (
@@ -373,7 +373,7 @@ def check_google_account(
                         ) from None
                     if "landing-header-signin" in page:
                         raise SignInRequired(
-                            "The saved Google session expired. Sign in to Automation again."
+                            "The saved Google session expired. Sign in to the selected account again."
                         )
                     csrf, session, build = _bootstrap(page, expected_email)
                     _account_check_timeout(deadline)
@@ -415,21 +415,21 @@ def load_verified_account(
         profile = manager.load_profile(require_protected=True)
     email = account_email(profile.email)
     if expected_email is not None and email != expected_email:
-        raise SetupError("The saved Automation profile uses a different Google account.")
+        raise SetupError("The protected profile uses a different Google account.")
     if (
         profile_name != PROFILE
         or profile.base_host not in HOSTS
         or profile.browser_backend != BROWSER_BACKEND
         or not profile.revision
     ):
-        raise SetupError("Set up the Automation account with the plugin login command.")
+        raise SetupError("Set up the selected Google account with the plugin login command.")
 
     verified = check_google_account(profile.cookies, email, profile.base_host)
     try:
         with get_profile_lock(profile_name):
             if profile.revision != protected_revision(profile_name):
                 raise SetupError(
-                    "The Automation profile changed during the account check. Try again."
+                    "The protected profile changed during the account check. Try again."
                 )
             saved = manager.save_profile(
                 cookies=verified.cookies,
@@ -444,6 +444,6 @@ def load_verified_account(
             )
     except StaleRevisionError:
         raise SetupError(
-            "The Automation profile changed during the account check. Try again."
+            "The protected profile changed during the account check. Try again."
         ) from None
     return replace(verified, revision=saved.revision)

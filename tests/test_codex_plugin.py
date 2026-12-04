@@ -253,7 +253,7 @@ def test_replacement_revision_requires_an_account_check(
     def refuse(profile_name, *, expected_email):
         assert profile_name == plugin.PROFILE
         assert expected_email == ACCOUNT.email
-        raise plugin.SetupError("The saved Automation profile uses a different Google account.")
+        raise plugin.SetupError("The protected profile uses a different Google account.")
 
     monkeypatch.setattr(_utils, "load_verified_account", refuse)
     with pytest.raises(plugin.SetupError, match="different Google account"):
@@ -262,8 +262,15 @@ def test_replacement_revision_requires_an_account_check(
     assert refresh_auth()["status"] == "error"
 
 
-def test_login_checks_identity_before_protected_save_and_removes_firefox(plugin_state, monkeypatch):
+@pytest.mark.parametrize("matching_account", [True, False], ids=["selected", "different"])
+def test_login_checks_identity_before_protected_save_and_removes_firefox(
+    plugin_state, monkeypatch, matching_account
+):
     calls = []
+    saved = []
+    selected_email = "Analyst+Notebook@research.example.org"
+    expected_email = selected_email.casefold()
+    provider_email = selected_email if matching_account else "other@research.example.org"
     firefox_executable = plugin_state / "firefox"
     process = SimpleNamespace(poll=lambda: None)
     closed = False
@@ -281,29 +288,40 @@ def test_login_checks_identity_before_protected_save_and_removes_firefox(plugin_
 
     def bind(cookies, email, host, *, deadline):
         assert cookies == COOKIES
-        assert email == "automation@example.com"
+        assert email == expected_email
         assert host == "notebooklm.google.com"
         assert deadline > plugin.time.monotonic()
         assert calls[0].exists()
         assert not closed
-        return ACCOUNT
+        page = BOOTSTRAP.replace(ACCOUNT.email, provider_email)
+        csrf, session, build = codex_auth._bootstrap(page, email)
+        return replace(ACCOUNT, email=email, csrf_token=csrf, session_id=session, build_label=build)
 
     def save(**kwargs):
         assert closed
         assert not calls[0].exists()
         assert kwargs["require_protected"]
-        assert kwargs["email"] == "automation@example.com"
+        assert kwargs["email"] == expected_email
         assert kwargs["cookies"] == COOKIES
         assert kwargs["base_host"] == "notebook.google.com"
         assert plugin.get_storage_status("automation")["mode"] == "protected"
+        saved.append(kwargs)
 
     monkeypatch.setattr(plugin, "open_firefox_profile", launch)
     monkeypatch.setattr(plugin, "read_google_cookies", lambda *args, **kwargs: COOKIES)
     monkeypatch.setattr(plugin, "check_google_account", bind)
     monkeypatch.setattr(plugin, "AuthManager", lambda name: SimpleNamespace(save_profile=save))
     monkeypatch.setattr(plugin, "keystore_available", lambda: True)
-    plugin._login("Automation@example.com", firefox_executable)
+    if matching_account:
+        plugin._login(selected_email, firefox_executable)
+        assert len(saved) == 1
+    else:
+        with pytest.raises(plugin.SetupError, match="Google returned a different account."):
+            plugin._login(selected_email, firefox_executable)
+        assert not saved
+        assert not plugin.get_storage_status(plugin.PROFILE)["has_marker"]
     assert len(calls) == 1
+    assert closed and not calls[0].exists()
 
 
 @pytest.fixture
@@ -330,7 +348,7 @@ def test_login_checks_only_changed_cookies_and_limits_requests(monkeypatch, logi
     def check(rows, email, host, *, deadline):
         requests.append((login_clock.now, email, deadline))
         if rows == COOKIES:
-            raise codex_auth.SignInRequired("Sign in to Automation.")
+            raise codex_auth.SignInRequired("Sign in to the selected account.")
         return ACCOUNT
 
     monkeypatch.setattr(plugin, "read_google_cookies", snapshot)
@@ -368,7 +386,7 @@ def test_login_accepts_a_new_snapshot_after_a_normal_exit(monkeypatch, login_clo
     def check(rows, email, host, *, deadline):
         requests.append(login_clock.now)
         if rows == COOKIES:
-            raise codex_auth.SignInRequired("Sign in to Automation.")
+            raise codex_auth.SignInRequired("Sign in to the selected account.")
         return ACCOUNT
 
     monkeypatch.setattr(plugin, "read_google_cookies", snapshot)
@@ -597,7 +615,7 @@ raise SystemExit(plugin.main())
     command = StdioServerParameters(command=sys.executable, args=["-I", "-c", mock_google])
     async with stdio_client(command) as (read, write), ClientSession(read, write) as session:
         info = await session.initialize()
-        assert "Automation account" in info.instructions
+        assert "selected Google account" in info.instructions
         tools = await session.list_tools()
         names = {tool.name for tool in tools.tools}
         assert {
@@ -612,4 +630,4 @@ raise SystemExit(plugin.main())
             "operations_reconcile",
         } <= names
         response = await session.call_tool("profile", {"action": "switch", "name": "personal"})
-        assert "uses only its Automation profile" in response.content[0].text
+        assert "uses only its protected profile" in response.content[0].text

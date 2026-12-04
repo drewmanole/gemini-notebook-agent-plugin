@@ -1,6 +1,6 @@
 ---
 name: notebook-research
-description: Ask cited questions about selected Gemini Notebook Automation sources or find and review new sources with Fast Research or Deep Research.
+description: Ask questions about selected Gemini Notebook sources and get answers with citations. Find and review new sources with Fast Research or Deep Research.
 ---
 
 # Notebook Research

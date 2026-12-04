@@ -9,12 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The Codex plugin uses a protected Automation profile and includes skills for sources, research, and Studio.
+- The plugin includes installation instructions and Gemini Notebook icons for light and dark appearance.
+- The Codex plugin uses a protected Google session and includes skills for sources, research, and Studio.
 - The source journal saves receipts across restarts. The MCP can compare a catalogue and import PDF, text, and URL sources with separate operation IDs.
 - The Codex plugin checks local upload directories and lets the operator select the URL method before the write.
 
 ### Fixed
 
+- Plugin sign-in instructions explain how to use a selected Google account.
 - The Codex plugin checks sign-in while Firefox is open, including when Firefox locks its cookie database. It checks both approved Notebook addresses as needed and closes the separate browser after Google confirms the Automation account.
 - The Codex plugin accepts session cookies after a session update. It verifies the saved account before it uses new session data.
 - Source receipts distinguish local input errors, unconfirmed writes, and confirmed writes. A confirmed write stays confirmed if processing fails.
