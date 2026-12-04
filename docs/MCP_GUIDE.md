@@ -1,6 +1,6 @@
 # MCP Guide
 
-Complete reference for the Gemini Notebook (formerly Google NotebookLM) MCP server — **55 tools** for AI assistants.
+Reference for the Gemini Notebook MCP server.
 
 ## Installation
 
@@ -96,6 +96,41 @@ source_add(
     wait_timeout=120.0        # seconds to wait
 )
 ```
+
+### Recorded source operations
+
+The [local Codex plugin](CODEX_PLUGIN.md) requires an operation ID for each
+source. Supply a UUID in `source_add(operation_id=...)` for one source. For a
+list of URLs, use `source_add(urls=..., operation_ids=...)`. Give one UUID for
+each URL, in the same order. Use `library_import` for a mix of source types.
+A saved Google profile is required for all recorded operations. Outside the
+Codex plugin, operation IDs enable the same journal for `source_add`.
+
+Use the original UUID, notebook, and source parameters to get the saved
+receipt without another write. You can read the receipt with `operations_get`
+if the original file is no longer available.
+
+| Tool | Description |
+|------|-------------|
+| `library_compare` | Compare source IDs, URLs, or filenames with the notebook. |
+| `library_import` | Import selected PDF, text, and URL sources and return one receipt per item. |
+| `operations_get` | Read the saved receipt for a source operation. |
+| `operations_list` | List recent receipts for the selected notebook and profile. |
+| `operations_reconcile` | Read the current notebook inventory and look for the recorded source ID. |
+
+An import stops when an item has no confirmed write. It returns the earlier
+receipts and marks items it did not attempt as `not_attempted`. Review the
+stopped item before you submit the remaining items separately.
+
+| Receipt | Meaning |
+|---------|---------|
+| `ok` | Google confirmed the write. Use `processing_status` or reconcile by ID to check the source. |
+| `not_sent` | A local check stopped the request before the write. |
+| `unknown` | Google can have applied the write. Keep the ID and check the receipt. |
+
+For a PDF, a registered source can exist before the upload ends. If you
+request a custom title, `title_status` reports the result of the separate
+title change. Acceptance of the PDF and the title change have separate results.
 
 ### Querying (4 tools)
 
@@ -466,7 +501,7 @@ pipeline(action="run", notebook_id="abc", pipeline_name="ingest-and-podcast", in
 
 ## Context Window Tips
 
-This MCP has **55 tools** which consume context. Best practices:
+MCP tool descriptions consume context.
 
 - **Disable when not using**: In Claude Code, use `@gemini-notebook-mcp` to toggle
 - **Hide tools you don't need**: See [Selective tool exposure](#selective-tool-exposure) below to expose only a subset

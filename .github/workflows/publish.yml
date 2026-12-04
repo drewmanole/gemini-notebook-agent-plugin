@@ -7,6 +7,7 @@ on:
 jobs:
   publish:
     name: Build and publish to PyPI
+    if: ${{ github.repository == 'jacob-bd/gemini-notebook-mcp-cli' }}
     runs-on: ubuntu-latest
     permissions:
       id-token: write  # Required for trusted publishing (OIDC)

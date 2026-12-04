@@ -1,9 +1,9 @@
-# Getting Started
+# Getting started with the CLI and MCP server
 
-A practical guide to going from "just installed" to "Gemini Notebook (formerly Google NotebookLM) is wired
-into my agent." For background on what the project is and the full feature
-list, see the [README](../README.md). For deep command/tool reference, see
-the [CLI Guide](CLI_GUIDE.md) and [MCP Guide](MCP_GUIDE.md).
+Use this guide to install the standalone Gemini Notebook CLI or MCP server.
+For the Codex plugin, see the [plugin setup guide](CODEX_PLUGIN.md). For a
+feature list, see the [upstream README](https://github.com/jacob-bd/gemini-notebook-mcp-cli/blob/v0.16.10/README.md).
+For commands and tools, see the [CLI Guide](CLI_GUIDE.md) and [MCP Guide](MCP_GUIDE.md).
 
 ## Contents
 
@@ -17,10 +17,10 @@ the [CLI Guide](CLI_GUIDE.md) and [MCP Guide](MCP_GUIDE.md).
 
 If you have never used `notebooklm-mcp-cli` before, the path is:
 
-1. **Install** — `uv tool install notebooklm-mcp-cli`. This gives you both
-   the `nlm` CLI and the `notebooklm-mcp` server binary. See the
-   [README → Installation](../README.md#installation) section for
-   alternatives (`uvx`, `pip`, `pipx`, source install).
+1. **Install.** Run `uv tool install notebooklm-mcp-cli` to install both
+   the `nlm` CLI and the `notebooklm-mcp` server. See
+   [upstream installation options](https://github.com/jacob-bd/gemini-notebook-mcp-cli/blob/v0.16.10/README.md#installation)
+   for `uvx`, `pip`, `pipx`, and installation from source.
 2. **Authenticate** — `nlm login`. The CLI extracts your Google cookies
    from a managed browser session. See the
    [Authentication Guide](AUTHENTICATION.md) for the supported methods

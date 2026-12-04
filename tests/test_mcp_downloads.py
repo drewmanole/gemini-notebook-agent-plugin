@@ -2,6 +2,7 @@
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from notebooklm_tools.core.download import DownloadMixin
 from notebooklm_tools.mcp.tools import downloads
 from notebooklm_tools.services.errors import ServiceError, ValidationError
 
@@ -32,6 +33,35 @@ def _sweep_result(**overrides):
     }
     result.update(overrides)
     return result
+
+
+def test_xlsx_data_table_cannot_be_downloaded_as_csv(tmp_path, monkeypatch):
+    monkeypatch.setenv("NOTEBOOKLM_DOWNLOAD_DIR", str(tmp_path))
+    client = DownloadMixin(cookies={"SID": "cookie"}, csrf_token="test")
+    artifact = ["xlsx-1", "Table", client.STUDIO_TYPE_DATA_TABLE_XLSX, None, 3]
+    artifact.extend([None] * 19)
+    artifact.append(
+        [
+            "table.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            None,
+            "https://example.test/download",
+        ]
+    )
+    output = tmp_path / "table.csv"
+    output.write_bytes(b"keep the existing file")
+
+    with (
+        patch.object(client, "_list_raw", return_value=[artifact]),
+        patch.object(client, "_download_url_sync") as fetch,
+        patch("notebooklm_tools.mcp.tools.downloads.get_client", return_value=client),
+    ):
+        result = downloads.download_artifact("nb-1", "data_table", "table.csv", "xlsx-1")
+
+    assert result["status"] == "error"
+    assert "data_table_xlsx" in result["error"]
+    assert output.read_bytes() == b"keep the existing file"
+    fetch.assert_not_called()
 
 
 def test_requires_either_notebook_id_or_all_notebooks():

@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The plugin includes installation instructions and Gemini Notebook icons for light and dark appearance.
+- The Codex plugin uses a protected Google session and includes skills for sources, research, and Studio.
+- The source journal saves receipts across restarts. The MCP can compare a catalogue and import PDF, text, and URL sources with separate operation IDs.
+- The Codex plugin checks local upload directories and lets the operator select the URL method before the write.
+
+### Fixed
+
+- Plugin sign-in instructions explain how to use a selected Google account.
+- The Codex plugin checks sign-in while Firefox is open, including when Firefox locks its cookie database. It checks both approved Notebook addresses as needed and closes the separate browser after Google confirms the Automation account.
+- The Codex plugin accepts session cookies after a session update. It verifies the saved account before it uses new session data.
+- Source receipts distinguish local input errors, unconfirmed writes, and confirmed writes. A confirmed write stays confirmed if processing fails.
+- A URL list uses one operation ID for each URL. Repeating the list with the same IDs returns its saved receipts.
+- The protected plugin reads the source ID from the file registration response before it sends the file.
+- Table downloads check the available format before they write a CSV or XLSX file.
+- Tag search matches tags that contain more than one word.
+- The MCP can read, export, and save a new chat before Google returns it in chat history.
+- Protected batch and pipeline runs use stable operation IDs for source writes. An unconfirmed write stops the remaining writes.
+
 ## [0.16.10] - 2026-11-30
 
 ### Fixed

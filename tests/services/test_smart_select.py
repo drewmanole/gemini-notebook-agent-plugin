@@ -124,6 +124,24 @@ class TestSmartSelect:
         result = smart_select("ai,mcp")
         assert result["count"] == 1
 
+    def test_select_matches_full_multiword_tags(self, tags_dir):
+        tag_add("nb-001", ["relay    maintenance", "safety"])
+        tag_add("nb-002", ["safety"])
+
+        result = smart_select("Safety, check RELAY\t maintenance today")
+
+        assert [entry["notebook_id"] for entry in result["matched_notebooks"]] == [
+            "nb-001",
+            "nb-002",
+        ]
+        assert smart_select("relay maintenance")["count"] == 1
+
+    @pytest.mark.parametrize("query", ["relay", "relays maintenance", "relay, maintenance"])
+    def test_select_rejects_partial_multiword_tags(self, tags_dir, query):
+        tag_add("nb-001", ["relay maintenance"])
+
+        assert smart_select(query)["count"] == 0
+
     def test_select_no_matches(self, tags_dir):
         tag_add("nb-001", ["ai"], "AI")
         result = smart_select("finance")

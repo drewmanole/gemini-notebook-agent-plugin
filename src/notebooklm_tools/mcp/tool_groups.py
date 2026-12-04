@@ -44,12 +44,17 @@ TOOL_GROUPS: dict[str, set[str]] = {
         "source_list_drive",
         "source_describe",
         "source_get_content",
+        "library_compare",
+        "operations_get",
+        "operations_list",
+        "operations_reconcile",
     },
     "sources_manage": {
         "source_add",
         "source_rename",
         "source_delete",
         "source_sync_drive",
+        "library_import",
     },
     "chat": {
         "notebook_query",

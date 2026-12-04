@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from ..core.client import NotebookLMClient
-from ..core.errors import ArtifactDownloadError, ClientAuthenticationError
+from ..core.errors import ArtifactDownloadError, ArtifactFormatError, ClientAuthenticationError
 from ..utils.config import get_home_dir, get_storage_dir
 from ._compat import TypedDict
 from .errors import ServiceError, ValidationError
@@ -378,6 +378,8 @@ def download_sync(
         )
     except (ValidationError, ServiceError):
         raise
+    except ArtifactFormatError as e:
+        raise ValidationError(e.message) from e
     except ClientAuthenticationError as e:
         raise ServiceError(
             f"Failed to download {artifact_type}: {e}",
@@ -427,6 +429,8 @@ async def _download_once_async(
         )
     except (ValidationError, ServiceError):
         raise
+    except ArtifactFormatError as e:
+        raise ValidationError(e.message) from e
     except ClientAuthenticationError as e:
         raise ServiceError(
             f"Failed to download {artifact_type}: {e}",
@@ -969,7 +973,12 @@ def _dispatch_sync(
     elif artifact_type == "mind_map":
         return client.download_mind_map(notebook_id, output_path, artifact_id)
     elif artifact_type in ("data_table", "data_table_xlsx"):
-        return client.download_data_table(notebook_id, output_path, artifact_id)
+        return client.download_data_table(
+            notebook_id,
+            output_path,
+            artifact_id,
+            file_format="csv" if artifact_type == "data_table" else "xlsx",
+        )
     elif artifact_type == "file":
         return client.download_file(notebook_id, output_path, artifact_id)
     else:
@@ -1019,7 +1028,12 @@ async def _dispatch_async(
         )
     elif artifact_type in ("data_table", "data_table_xlsx"):
         return await _resolve_download_result(
-            client.download_data_table(notebook_id, output_path, artifact_id)
+            client.download_data_table(
+                notebook_id,
+                output_path,
+                artifact_id,
+                file_format="csv" if artifact_type == "data_table" else "xlsx",
+            )
         )
     elif artifact_type == "file":
         return await _resolve_download_result(

@@ -10,7 +10,7 @@ import re
 import uuid
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import httpx
@@ -18,6 +18,7 @@ import httpx
 from .base import BaseClient, logger
 from .errors import (
     ArtifactDownloadError,
+    ArtifactFormatError,
     ArtifactNotFoundError,
     ArtifactNotReadyError,
     ArtifactParseError,
@@ -1116,39 +1117,72 @@ class DownloadMixin(BaseClient):
         notebook_id: str,
         output_path: str,
         artifact_id: str | None = None,
+        *,
+        file_format: Literal["csv", "xlsx"] | None = None,
     ) -> str:
         """Download a data table as CSV or an XLSX export.
 
         Args:
             notebook_id: The notebook ID.
             output_path: Path to save the CSV or XLSX file.
-            artifact_id: Specific artifact ID, or uses first completed data table.
+            artifact_id: Specific artifact ID. Defaults to the first completed table in the format.
+            file_format: Required file format. Defaults to the output file extension.
 
         Returns:
             The output path where the file was saved.
         """
+        output = Path(output_path)
+        extension = output.suffix.lower()
+        if file_format is None:
+            if extension == ".csv":
+                file_format = "csv"
+            elif extension == ".xlsx":
+                file_format = "xlsx"
+        if (
+            file_format is not None
+            and extension in (".csv", ".xlsx")
+            and extension != f".{file_format}"
+        ):
+            raise ArtifactFormatError(
+                f"Use a .{file_format} output path for {file_format.upper()}."
+            )
+
+        table_types = {"csv": self.STUDIO_TYPE_DATA_TABLE, "xlsx": self.STUDIO_TYPE_DATA_TABLE_XLSX}
+        requested_type = table_types[file_format] if file_format is not None else None
         artifacts = self._list_raw(notebook_id)
 
-        # Filter for completed data tables (Type 9) and XLSX exports (Type 10).
+        # Type 10 also includes other file exports. Check the file MIME type.
         candidates = []
         for a in artifacts:
-            if isinstance(a, list) and len(a) > 4:  # noqa: SIM102
-                if (
-                    a[2] in (self.STUDIO_TYPE_DATA_TABLE, self.STUDIO_TYPE_DATA_TABLE_XLSX)
-                    and a[4] == 3
-                ):
-                    candidates.append(a)
+            if not isinstance(a, list) or len(a) <= 4 or a[4] != 3:
+                continue
+            if a[2] == self.STUDIO_TYPE_DATA_TABLE or (
+                a[2] == self.STUDIO_TYPE_DATA_TABLE_XLSX
+                and len(a) > 24
+                and isinstance(a[24], list)
+                and len(a[24]) > 1
+                and a[24][1] == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            ):
+                candidates.append(a)
 
         if not candidates:
             raise ArtifactNotReadyError("data_table")
 
-        target = None
         if artifact_id:
             target = next((a for a in candidates if a[0] == artifact_id), None)
             if not target:
                 raise ArtifactNotReadyError("data_table", artifact_id)
         else:
-            target = candidates[0]
+            target = next((a for a in candidates if a[2] == requested_type), candidates[0])
+
+        if file_format is not None and target[2] != requested_type:
+            if target[2] == self.STUDIO_TYPE_DATA_TABLE_XLSX:
+                raise ArtifactFormatError(
+                    "This table is available as XLSX. Use data_table_xlsx with a .xlsx output path."
+                )
+            raise ArtifactFormatError(
+                "This table is available as CSV. Use data_table with a .csv output path."
+            )
 
         try:
             if target[2] == self.STUDIO_TYPE_DATA_TABLE_XLSX:
@@ -1172,7 +1206,6 @@ class DownloadMixin(BaseClient):
             headers, rows = self._parse_data_table(raw_data)
 
             # Write to CSV
-            output = Path(output_path)
             output.parent.mkdir(parents=True, exist_ok=True)
 
             with open(output, "w", newline="", encoding="utf-8-sig") as f:

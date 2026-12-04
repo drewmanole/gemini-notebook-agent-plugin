@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 # =============================================================================
 
 STORAGE_DIR_NAME = ".notebooklm-mcp-cli"
+CODEX_PLUGIN_PROFILE_ENV = "NOTEBOOKLM_CODEX_PLUGIN_PROFILE"
 
 
 def get_home_dir() -> Path:

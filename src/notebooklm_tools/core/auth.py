@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from notebooklm_tools.utils.config import get_base_url
+from notebooklm_tools.utils.config import CODEX_PLUGIN_PROFILE_ENV, get_base_url
 
 # Use logging instead of print to avoid corrupting MCP stdio protocol
 logger = logging.getLogger(__name__)
@@ -111,7 +111,9 @@ def load_cached_tokens(profile_name: str | None = None) -> AuthTokens | None:
     (redirect to login during CSRF refresh) is the real validity test.
     Cookies often last much longer than any arbitrary time limit.
     """
-    ensure_profile_ready(profile_name)
+    plugin_profile = os.environ.get(CODEX_PLUGIN_PROFILE_ENV)
+    if not plugin_profile:
+        ensure_profile_ready(profile_name)
 
     # 1. Try the requested profile first (Unified Auth)
     manager = get_auth_manager(profile_name)
@@ -132,10 +134,13 @@ def load_cached_tokens(profile_name: str | None = None) -> AuthTokens | None:
         except Exception as e:
             from notebooklm_tools.utils.config import get_auth_storage_mode
 
-            if get_auth_storage_mode(manager.profile_name) == "protected":
+            if plugin_profile or get_auth_storage_mode(manager.profile_name) == "protected":
                 # Protected mode must NEVER silently swallow store errors into stale root auth.json!
                 raise
             logger.debug(f"Failed to load auth profile: {e}")
+
+    if plugin_profile:
+        return None
 
     # A named non-default profile must never inherit credentials from the
     # single-account legacy cache.
@@ -571,7 +576,9 @@ class AuthManager:
             or (profile_path / "credentials.enc").exists()
         )
 
-    def load_profile(self, force_reload: bool = False) -> Profile:
+    def load_profile(
+        self, force_reload: bool = False, *, require_protected: bool = False
+    ) -> Profile:
         """Load the current profile from disk."""
         from datetime import datetime
 
@@ -582,13 +589,28 @@ class AuthManager:
         )
         from notebooklm_tools.utils.config import get_auth_storage_mode
 
-        if self._profile is not None and not force_reload:
+        plugin_profile = os.environ.get(CODEX_PLUGIN_PROFILE_ENV)
+        if plugin_profile and self.profile_name != plugin_profile:
+            raise AuthenticationError(message="The plugin uses only its protected profile.")
+
+        require_protected = require_protected or bool(plugin_profile)
+        if not require_protected and self._profile is not None and not force_reload:
             return self._profile
 
         if not self.profile_exists():
             raise ProfileNotFoundError(self.profile_name)
 
         mode = get_auth_storage_mode(self.profile_name)
+        if require_protected:
+            from notebooklm_tools.core.auth_migration import read_operation_marker
+
+            if (
+                mode != "protected"
+                or self.cookies_file.exists()
+                or (self.profile_dir / "auth.json").exists()
+                or read_operation_marker(self.profile_name) is not None
+            ):
+                raise AuthenticationError(message="The plugin profile requires Protected Mode.")
 
         if mode == "protected":
             # If plain cookies.json also exists in protected mode, check for conflict
@@ -680,6 +702,8 @@ class AuthManager:
         base_host: str | None = None,
         browser_backend: str | None = None,
         expected_revision: str | None = None,
+        *,
+        require_protected: bool = False,
     ) -> Profile:
         """Save credentials to the current profile.
 
@@ -698,6 +722,10 @@ class AuthManager:
         )
         from notebooklm_tools.core.exceptions import AccountMismatchError, AuthenticationError
         from notebooklm_tools.utils.config import safe_mkdir
+
+        plugin_profile = os.environ.get(CODEX_PLUGIN_PROFILE_ENV)
+        if plugin_profile and self.profile_name != plugin_profile:
+            raise AuthenticationError(message="The plugin uses only its protected profile.")
 
         with get_profile_lock(self.profile_name):
             # Guard: check for account mismatch before overwriting
@@ -736,6 +764,12 @@ class AuthManager:
 
             # Check raw mode strictly UNDER THE LOCK
             mode = get_raw_on_disk_storage_mode(self.profile_name)
+            if (require_protected or plugin_profile) and (
+                mode != "protected"
+                or self.cookies_file.exists()
+                or (self.profile_dir / "auth.json").exists()
+            ):
+                raise AuthenticationError(message="The plugin profile requires Protected Mode.")
 
             if mode == "protected":
                 # Strip secrets from preserved metadata

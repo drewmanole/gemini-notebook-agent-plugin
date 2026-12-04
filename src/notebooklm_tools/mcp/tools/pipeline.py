@@ -13,6 +13,8 @@ def pipeline(
     input_url: str = "",
     description: str = "",
     steps: list[dict] | None = None,
+    operation_id: str | None = None,
+    confirm: bool = False,
 ) -> ResultDict:
     """Manage and execute multi-step notebook pipelines.
 
@@ -29,6 +31,8 @@ def pipeline(
         input_url: URL variable for pipelines that need it (replaces $INPUT_URL)
         description: Pipeline description (for action=create)
         steps: Step definitions (required for action=create)
+        operation_id: UUID for a pipeline that adds sources in the protected plugin
+        confirm: Approval for Studio and notebook deletion steps in the protected plugin
     """
     try:
         if action == "run":
@@ -40,8 +44,19 @@ def pipeline(
             variables: dict[str, str] = {}
             if input_url:
                 variables["INPUT_URL"] = input_url
-            result = pipeline_service.pipeline_run(client, notebook_id, pipeline_name, variables)
-            return {"status": "success", **result}
+            options = {}
+            if operation_id is not None:
+                options["operation_id"] = operation_id
+            if confirm:
+                options["confirm"] = True
+            result = pipeline_service.pipeline_run(
+                client, notebook_id, pipeline_name, variables, **options
+            )
+            status = "partial" if operation_id is not None and result["failed"] else "success"
+            return {"status": status, **result}
+
+        if operation_id is not None:
+            return error_result("Use operation_id for the run action.")
 
         elif action == "list":
             pipelines = pipeline_service.pipeline_list()

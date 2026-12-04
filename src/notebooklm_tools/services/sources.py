@@ -3,14 +3,20 @@
 import os
 import time
 import urllib.parse
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, NotRequired
+from uuid import UUID, uuid4
 
 from ..core.client import NotebookLMClient
-from ..core.exceptions import SourceProcessingError
+from ..core.constants import TRANSIENT_MEDIA_FILE_EXTENSIONS
+from ..core.exceptions import FileValidationError, SourceProcessingError
+from ..utils.config import CODEX_PLUGIN_PROFILE_ENV
+from ..utils.plugin_settings import PluginSettings, get_plugin_settings
 from ._compat import TypedDict
 from .errors import ServiceError, ValidationError
+from .source_journal import SourceJournal, SourceJournalUnavailable, SourceReceipt, SourceScope
 
 _FRESHNESS_MAX_WORKERS = 8
 
@@ -55,6 +61,8 @@ class AddSourceResult(TypedDict):
     source_type: str
     source_id: str
     title: str
+    processing_status: NotRequired[str]
+    title_status: NotRequired[str]
 
 
 class DriveSourceInfo(TypedDict, total=False):
@@ -114,6 +122,39 @@ class BulkAddResult(TypedDict):
 
     results: list[AddSourceResult]
     added_count: int
+    receipts: NotRequired[list[dict[str, Any]]]
+
+
+class SourceOperationError(ServiceError):
+    """Report an unconfirmed source operation with its receipt."""
+
+    def __init__(self, receipt):
+        message, hint = source_operation_message(receipt)
+        super().__init__(message, hint=hint)
+        self.receipt = receipt
+
+
+def guarded_plugin() -> bool:
+    """Use the protected source workflow in the local Codex plugin."""
+    return bool(os.environ.get(CODEX_PLUGIN_PROFILE_ENV))
+
+
+def source_operation_message(receipt: SourceReceipt) -> tuple[str, str | None]:
+    """Give recovery instructions that match the saved result."""
+    if receipt["outcome"] == "not_sent":
+        return (
+            "The source was not sent.",
+            "Check the selected file or input before you request a new operation.",
+        )
+    if receipt.get("result", {}).get("reason_code") == "authentication_required":
+        return (
+            "The source result is unconfirmed. Google requires authentication.",
+            "Sign in again, then check the saved receipt before you start a new operation.",
+        )
+    return (
+        "The source operation is unconfirmed.",
+        "Use operations_get or operations_reconcile before a new write.",
+    )
 
 
 def validate_source_type(source_type: str) -> None:
@@ -146,6 +187,50 @@ def add_source(
     wait: bool = False,
     wait_timeout: float = 120.0,
 ) -> AddSourceResult:
+    """Add one source through the active workflow."""
+    options = {
+        "url": url,
+        "text": text,
+        "title": title,
+        "file_path": file_path,
+        "document_id": document_id,
+        "doc_type": doc_type,
+    }
+    if guarded_plugin():
+        receipt, result, _ = add_source_recorded(
+            client,
+            notebook_id,
+            source_type,
+            wait=wait,
+            wait_timeout=wait_timeout,
+            **options,
+        )
+        if result is None:
+            raise SourceOperationError(receipt)
+        return result
+    return _send_source(
+        client, notebook_id, source_type, wait=wait, wait_timeout=wait_timeout, **options
+    )
+
+
+def _send_source(
+    client: NotebookLMClient,
+    notebook_id: str,
+    source_type: str,
+    *,
+    url: str | None = None,
+    text: str | None = None,
+    title: str | None = None,
+    file_path: str | None = None,
+    document_id: str | None = None,
+    doc_type: str = "doc",
+    wait: bool = False,
+    wait_timeout: float = 120.0,
+    strict: bool = False,
+    on_registered: Callable[[str], None] | None = None,
+    expected_sha256: str | None = None,
+    plugin_settings: PluginSettings | None = None,
+) -> AddSourceResult:
     """Add a source to a notebook.
 
     Centralizes validation and routing for all source types.
@@ -171,6 +256,7 @@ def add_source(
         ServiceError: If the add operation fails
     """
     validate_source_type(source_type)
+    write_options: dict[str, Any] = {"strict": True} if strict else {}
 
     try:
         if source_type == "url":
@@ -182,7 +268,11 @@ def add_source(
                     f"URL scheme '{parsed.scheme}' is not allowed. "
                     f"Only http:// and https:// URLs are supported."
                 )
-            result = client.add_url_source(notebook_id, url, wait=wait, wait_timeout=wait_timeout)
+            if strict and plugin_settings is not None:
+                write_options["url_rpc_version"] = plugin_settings.url_rpc_version
+            result = client.add_url_source(
+                notebook_id, url, wait=wait, wait_timeout=wait_timeout, **write_options
+            )
             return _extract_result(result, "url", url)
 
         elif source_type == "text":
@@ -195,6 +285,7 @@ def add_source(
                 effective_title,
                 wait=wait,
                 wait_timeout=wait_timeout,
+                **write_options,
             )
             return _extract_result(result, "text", effective_title)
 
@@ -210,29 +301,39 @@ def add_source(
                 mime_type,
                 wait=wait,
                 wait_timeout=wait_timeout,
+                **write_options,
             )
             return _extract_result(result, "drive", effective_title)
 
         elif source_type == "file":
             if not file_path:
                 raise ValidationError("file_path is required for source_type='file'")
-            _validate_file_path_allowlist(file_path)
+            if plugin_settings is None:
+                _validate_file_path_allowlist(file_path)
             # If a custom title was supplied we must wait for the source to be
             # registered server-side before renaming — the NotebookLM rename
             # RPC accepts the call and returns success data for a source that
             # isn't yet fully registered, but the change silently never
             # propagates. Force wait=True in that case so the source is ready
             # when rename fires.
-            effective_wait = wait or bool(title)
+            effective_wait = wait or (not strict and bool(title))
+            if strict:
+                write_options.update(on_registered=on_registered, expected_sha256=expected_sha256)
+                if plugin_settings is not None:
+                    write_options["allowed_file_roots"] = plugin_settings.allowed_file_roots
             result = client.add_file(
-                notebook_id, file_path, wait=effective_wait, wait_timeout=wait_timeout
+                notebook_id,
+                file_path,
+                wait=effective_wait,
+                wait_timeout=wait_timeout,
+                **write_options,
             )
-            fallback_title = str(file_path).split("/")[-1]
+            fallback_title = Path(file_path).name
             # `client.add_file` doesn't accept a title parameter (the NotebookLM
             # upload RPC uses the filename), so we apply the caller's title via
             # a follow-up rename_source call. Without this, --title was silently
             # dropped for file uploads.
-            if title and result:
+            if not strict and title and result:
                 source_id = result.get("id") or result.get("source_id")
                 if source_id:
                     try:
@@ -244,17 +345,21 @@ def add_source(
                         # exists with the filename title. Don't mask the upload
                         # success by raising here.
                         pass
-            return _extract_result(result, "file", title or fallback_title)
+            return _extract_result(result, "file", (None if strict else title) or fallback_title)
 
     except (ValidationError, ServiceError):
         raise
     except SourceProcessingError as e:
+        if strict:
+            raise
         raise ServiceError(
             e.message,
             user_message=e.message,
             hint=e.hint,
         ) from e
     except Exception as e:
+        if strict:
+            raise
         if source_type == "file" and file_path:
             user_message = f"Could not add file source: {e}"
             hint = (
@@ -276,6 +381,311 @@ def add_source(
 
     # Should never reach here due to validate_source_type above
     raise ServiceError(f"Unexpected source type: {source_type}")
+
+
+def source_operation_context(
+    client: NotebookLMClient, notebook_id: str
+) -> tuple[SourceJournal, SourceScope]:
+    """Return the journal and scope for the selected saved account and notebook."""
+    from ..utils.config import get_storage_dir
+    from .profiles import get_active_profile, list_profiles
+
+    try:
+        notebook_id = str(UUID(notebook_id))
+    except (TypeError, ValueError, AttributeError):
+        raise ValidationError("Enter an exact notebook ID or use a saved alias.") from None
+    active = get_active_profile()
+    profile = getattr(client, "_profile_name", None)
+    if not profile or profile != active["profile"] or active["source"] == "env cookies":
+        raise ServiceError("Select a saved Google profile for recorded source operations.")
+    account = (
+        getattr(client, "_expected_account", None)
+        if guarded_plugin()
+        else next((row["email"] for row in list_profiles() if row["name"] == profile), None)
+    )
+    if not isinstance(account, str) or not account.strip():
+        raise ServiceError("Confirm the Google account for the selected profile.")
+    path = get_storage_dir() / "source-operations" / "journal.sqlite3"
+    return SourceJournal(path), SourceScope(profile, account, notebook_id)
+
+
+def source_catalogue(client: NotebookLMClient, notebook_id: str):
+    """Read the source inventory and verify the returned notebook ID."""
+    try:
+        sources = client.get_notebook_sources_with_types(notebook_id, verify_inventory=True)
+    except Exception:
+        raise ServiceError(
+            "Cannot verify the source inventory for the selected notebook."
+        ) from None
+    return [
+        {
+            "id": source["id"],
+            "title": source["title"],
+            "url": source["url"],
+            "processing_status": source["status"],
+        }
+        for source in sources
+    ]
+
+
+def send_prepared_source(
+    client: NotebookLMClient,
+    notebook_id: str,
+    options: dict[str, Any],
+    checkpoint: Callable[[str], None],
+    settings: PluginSettings | None,
+) -> AddSourceResult:
+    """Send one source request and return its confirmation before any further work."""
+    from ..core.errors import SourceMutationUnconfirmed
+    from .source_journal import SourceWriteNotSent, SourceWriteUncertain
+
+    try:
+        return _send_source(
+            client,
+            notebook_id,
+            **options,
+            strict=True,
+            on_registered=checkpoint,
+            plugin_settings=settings,
+        )
+    except SourceMutationUnconfirmed as error:
+        raise SourceWriteUncertain(
+            error.stage, error.source_id, reason_code=error.reason_code
+        ) from None
+    except SourceProcessingError as error:
+        raise SourceWriteUncertain("wait_ready", error.source_id) from None
+    except FileValidationError:
+        raise SourceWriteNotSent("file_unavailable_or_changed") from None
+    except ValidationError:
+        raise SourceWriteNotSent("invalid_input") from None
+    except Exception:
+        raise SourceWriteUncertain("source_add") from None
+
+
+def _finish_recorded_source(
+    client: NotebookLMClient,
+    journal: SourceJournal,
+    scope: SourceScope,
+    receipt: SourceReceipt,
+    result: AddSourceResult,
+    *,
+    file_path: str | None,
+    file_title: str | None,
+    wait: bool,
+    wait_timeout: float,
+) -> SourceReceipt:
+    """Read processing status and apply a requested file title once."""
+    if not wait and file_title is None:
+        return receipt
+    source_id = result["source_id"]
+    identifier = receipt["operation_id"]
+    try:
+        client.wait_for_source_ready(
+            scope.notebook_id,
+            source_id,
+            wait_timeout,
+            verify_inventory=True,
+            allow_transient_error=(
+                file_path is None
+                or Path(file_path).suffix.lower() in TRANSIENT_MEDIA_FILE_EXTENSIONS
+            ),
+        )
+    except TimeoutError:
+        processing = "pending"
+    except SourceProcessingError:
+        processing = "failed"
+    except Exception:
+        processing = "unknown"
+    else:
+        processing = "ready"
+
+    result["processing_status"] = processing
+    title_status = None
+    if file_title is not None:
+        title_status = "unconfirmed" if processing == "ready" else "not_attempted"
+        result["title_status"] = title_status
+    try:
+        receipt = journal.record_observation(
+            scope, identifier, processing_status=processing, title_status=title_status
+        )
+    except SourceJournalUnavailable:
+        if file_title is not None:
+            result["title_status"] = "not_attempted"
+        return receipt
+
+    if file_title is not None and processing == "ready":
+        try:
+            renamed = client.rename_source(scope.notebook_id, source_id, file_title, strict=True)
+        except Exception:
+            return receipt
+        if renamed is not None:
+            result.update(title=renamed["title"], title_status="applied")
+            try:
+                return journal.record_observation(scope, identifier, title_status="applied")
+            except SourceJournalUnavailable:
+                return receipt
+    return receipt
+
+
+def _record_prepared_source(
+    client: NotebookLMClient,
+    journal: SourceJournal,
+    scope: SourceScope,
+    identifier: str,
+    options: dict[str, Any],
+    fingerprint: dict[str, object],
+    *,
+    settings: PluginSettings | None,
+    wait: bool,
+    wait_timeout: float,
+) -> tuple[SourceReceipt, AddSourceResult | None]:
+    """Save the write result before reading status or setting a file title."""
+    result = None
+
+    def send(checkpoint):
+        nonlocal result
+        result = send_prepared_source(client, scope.notebook_id, options, checkpoint, settings)
+        return result
+
+    saved = journal.run(scope, identifier, fingerprint, send)
+    if saved["outcome"] == "ok" and result is not None:
+        saved = _finish_recorded_source(
+            client,
+            journal,
+            scope,
+            saved,
+            result,
+            file_path=options.get("file_path"),
+            file_title=options.get("title") if options["source_type"] == "file" else None,
+            wait=wait,
+            wait_timeout=wait_timeout,
+        )
+    return saved, result
+
+
+def _active_plugin_settings() -> PluginSettings | None:
+    if not guarded_plugin():
+        return None
+    try:
+        return get_plugin_settings()
+    except ValueError as error:
+        raise ValidationError(str(error)) from None
+
+
+def _saved_source_result(options: dict[str, Any], saved: SourceReceipt) -> AddSourceResult:
+    source_type = options["source_type"]
+    observation = saved.get("result", {})
+    title = options.get("title")
+    if source_type == "file" and observation.get("title_status") != "applied":
+        title = Path(options["file_path"]).name
+    result: AddSourceResult = {
+        "source_type": source_type,
+        "source_id": observation["source_id"],
+        "title": title
+        or options.get("url")
+        or ("Pasted Text" if source_type == "text" else "Drive Document"),
+    }
+    if processing := observation.get("processing_status"):
+        result["processing_status"] = processing
+    if title_status := observation.get("title_status"):
+        result["title_status"] = title_status
+    return result
+
+
+def add_source_recorded(
+    client,
+    notebook_id,
+    source_type,
+    *,
+    operation_id=None,
+    wait=False,
+    wait_timeout=120.0,
+    **fields,
+):
+    """Save a receipt before sending a single source request."""
+    from .source_library import prepare_source
+
+    validate_source_type(source_type)
+    identifier = str(uuid4()) if operation_id is None else operation_id
+    fields = {key: value for key, value in fields.items() if value is not None}
+    if source_type != "drive":
+        fields.pop("doc_type", None)
+    settings = _active_plugin_settings()
+    options, fingerprint = prepare_source(
+        {"source_type": source_type, "operation_id": identifier, **fields},
+        allowed_file_roots=None if settings is None else settings.allowed_file_roots,
+    )
+    journal, scope = source_operation_context(client, notebook_id)
+    saved, result = _record_prepared_source(
+        client,
+        journal,
+        scope,
+        identifier,
+        options,
+        fingerprint,
+        settings=settings,
+        wait=wait,
+        wait_timeout=wait_timeout,
+    )
+    if saved["outcome"] != "ok":
+        return saved, None, False
+    if result is None:
+        result = _saved_source_result(options, saved)
+    return saved, result, result.get("processing_status") == "ready"
+
+
+def import_source_catalogue(
+    client: NotebookLMClient,
+    notebook_id: str,
+    items: list[dict[str, str]],
+):
+    """Import the selected items with a durable receipt for each item."""
+    batch, _ = _import_recorded_sources(
+        client, notebook_id, items, pdf_only=True, wait=False, wait_timeout=120.0
+    )
+    return batch
+
+
+def _import_recorded_sources(
+    client,
+    notebook_id,
+    items,
+    *,
+    pdf_only,
+    wait,
+    wait_timeout,
+):
+    from .source_library import import_catalogue
+
+    journal, scope = source_operation_context(client, notebook_id)
+    settings = _active_plugin_settings()
+    results = []
+
+    def run(identifier, options, fingerprint):
+        saved, result = _record_prepared_source(
+            client,
+            journal,
+            scope,
+            identifier,
+            options,
+            fingerprint,
+            settings=settings,
+            wait=wait,
+            wait_timeout=wait_timeout,
+        )
+        if saved["outcome"] == "ok":
+            results.append(result or _saved_source_result(options, saved))
+        return saved
+
+    batch = import_catalogue(
+        journal,
+        scope,
+        items,
+        run,
+        pdf_only=pdf_only,
+        allowed_file_roots=None if settings is None else settings.allowed_file_roots,
+    )
+    return batch, results
 
 
 def _extract_result(
@@ -303,6 +713,7 @@ def add_sources(
     *,
     wait: bool = False,
     wait_timeout: float = 120.0,
+    operation_ids: list[str] | None = None,
 ) -> BulkAddResult:
     """Add multiple sources to a notebook.
 
@@ -337,6 +748,18 @@ def add_sources(
     for src in sources:
         st = src.get("source_type", "")
         validate_source_type(st)
+
+    if guarded_plugin() or operation_ids is not None:
+        if operation_ids is None or len(operation_ids) != len(sources):
+            raise ValidationError("Supply one operation ID for each source in the list.")
+        items = [
+            {**source, "operation_id": identifier}
+            for source, identifier in zip(sources, operation_ids, strict=True)
+        ]
+        batch, recorded = _import_recorded_sources(
+            client, notebook_id, items, pdf_only=False, wait=wait, wait_timeout=wait_timeout
+        )
+        return {"results": recorded, "added_count": len(recorded), "receipts": batch["items"]}
 
     # Separate URL sources for batching vs others for individual adds
     url_sources = [s for s in sources if s.get("source_type") == "url"]

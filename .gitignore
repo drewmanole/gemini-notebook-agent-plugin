@@ -83,7 +83,10 @@ notebooklm-mcp-*.mcpb
 
 # Agent config (local, not project source)
 .agent/
-.agents/
+.agents/*
+!.agents/plugins/
+.agents/plugins/*
+!.agents/plugins/marketplace.json
 
 # Claude / AI assistant settings
 .claude_settings.json

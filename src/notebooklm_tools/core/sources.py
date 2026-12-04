@@ -15,24 +15,204 @@ This mixin provides source-related operations:
 HTTP resumable upload implementation adapted from notebooklm-py.
 """
 
+import hashlib
+import hmac
+import os
+import re
+import stat
 import textwrap
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
-from typing import Any, Protocol, cast
-from urllib.parse import urlsplit
+from tempfile import TemporaryFile
+from typing import Any, BinaryIO, Literal, Protocol, cast
+from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 
 from . import constants
 from .base import SOURCE_ADD_TIMEOUT, BaseClient
-from .errors import RPCError
-from .exceptions import FileUploadError, FileValidationError, SourceProcessingError
+from .errors import ClientAuthenticationError, RPCError, SourceMutationUnconfirmed
+from .exceptions import (
+    AuthenticationError,
+    FileUploadError,
+    FileValidationError,
+    NLMError,
+    SourceProcessingError,
+)
 from .retry import execute_with_retry
+
+_HAS_DESCRIPTOR_TRAVERSAL = (
+    os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
+)
 
 
 class _NotebookLookupProtocol(Protocol):
     def get_notebook(self, notebook_id: str) -> Any: ...
+
+
+@contextmanager
+def _unconfirmed_source(stage: str, source_id: str | None = None) -> Iterator[None]:
+    try:
+        yield
+    except (SourceMutationUnconfirmed, SourceProcessingError):
+        raise
+    except (AuthenticationError, ClientAuthenticationError):
+        raise SourceMutationUnconfirmed(
+            stage, source_id, reason_code="authentication_required"
+        ) from None
+    except httpx.HTTPStatusError as error:
+        reason = (
+            "authentication_required" if error.response.status_code in {401, 403} else "http_error"
+        )
+        raise SourceMutationUnconfirmed(stage, source_id, reason_code=reason) from None
+    except httpx.RequestError:
+        raise SourceMutationUnconfirmed(stage, source_id, reason_code="transport_error") from None
+    except RPCError:
+        raise SourceMutationUnconfirmed(stage, source_id, reason_code="rpc_error") from None
+    except (
+        httpx.HTTPError,
+        NLMError,
+        OSError,
+        ValueError,
+        IndexError,
+        TypeError,
+    ):
+        # HTTP exception text can contain credentials or an upload URL.
+        raise SourceMutationUnconfirmed(stage, source_id) from None
+
+
+def _open_source_descriptor(file_path: Path, flags: int, *, confined: bool) -> int:
+    if confined and _HAS_DESCRIPTOR_TRAVERSAL:
+        directory_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+        directory = os.open(file_path.anchor, directory_flags)
+        try:
+            # Open each part relative to the directory that is already open.
+            for part in file_path.parts[1:-1]:
+                child = os.open(part, directory_flags, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            return os.open(file_path.name, flags, dir_fd=directory)
+        finally:
+            os.close(directory)
+    if confined and os.name != "nt":
+        raise FileValidationError("This platform cannot check the upload path.")
+    if file_path.is_symlink():
+        raise FileValidationError("Select a regular file.")
+    return os.open(file_path, flags)
+
+
+def _windows_source_path(descriptor: int) -> Path:
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    # Check the path of the file that was opened, including any junctions.
+    get_path = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+    get_path.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    get_path.restype = wintypes.DWORD
+    handle = msvcrt.get_osfhandle(descriptor)
+    size = get_path(handle, None, 0, 0)
+    if not size:
+        raise ctypes.WinError(ctypes.get_last_error())
+    buffer = ctypes.create_unicode_buffer(size)
+    if not 0 < get_path(handle, buffer, size, 0) < size:
+        raise FileValidationError("Could not check the upload path.")
+    name = buffer.value
+    if name.startswith("\\\\?\\UNC\\"):
+        return Path("\\\\" + name[8:])
+    return Path(name.removeprefix("\\\\?\\"))
+
+
+@contextmanager
+def open_source_file(
+    file_path: Path, allowed_file_roots: tuple[Path, ...] | None = None
+) -> Iterator[BinaryIO]:
+    """Open one regular file for a guarded source upload."""
+    file_path = Path(os.path.abspath(file_path))
+    if allowed_file_roots is not None and not any(
+        file_path.is_relative_to(Path(os.path.abspath(root))) for root in allowed_file_roots
+    ):
+        raise FileValidationError("Select a file in an allowed upload directory.")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    with ExitStack() as cleanup:
+        try:
+            descriptor = _open_source_descriptor(
+                file_path, flags, confined=allowed_file_roots is not None
+            )
+            cleanup.callback(os.close, descriptor)
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise FileValidationError("Select a regular file.")
+            if (
+                allowed_file_roots is not None
+                and os.name == "nt"
+                and _windows_source_path(descriptor) != file_path
+            ):
+                raise FileValidationError("Select a file without symbolic links.")
+            source = cleanup.enter_context(os.fdopen(descriptor, "rb", closefd=False))
+        except (OSError, ValueError):
+            raise FileValidationError("Could not open the file for the guarded upload.") from None
+        yield source
+
+
+@contextmanager
+def _checked_upload(
+    file_path: Path, expected_sha256: str | None, allowed_file_roots: tuple[Path, ...] | None
+) -> Iterator[tuple[BinaryIO, int]]:
+    """Keep a private copy of the file whose hash is stored in the receipt."""
+    digest = hashlib.sha256()
+    with ExitStack() as cleanup:
+        try:
+            snapshot = cleanup.enter_context(TemporaryFile())
+        except OSError:
+            raise FileValidationError(
+                "Could not create a temporary copy for the guarded upload."
+            ) from None
+        try:
+            with open_source_file(file_path, allowed_file_roots) as source:
+                while chunk := source.read(65536):
+                    digest.update(chunk)
+                    snapshot.write(chunk)
+            size = snapshot.tell()
+            snapshot.seek(0)
+        except OSError:
+            raise FileValidationError("Could not read the file for the guarded upload.") from None
+        if size == 0:
+            raise FileValidationError("The selected file is empty.")
+        if expected_sha256 is not None and not hmac.compare_digest(
+            digest.hexdigest(), expected_sha256
+        ):
+            raise FileValidationError("The file has changed since it was selected.")
+        yield snapshot, size
+
+
+def _check_upload_target(upload_url: str, expected_url: str) -> None:
+    """Allow an upload session only on the configured Google upload endpoint."""
+    if not upload_url.isascii() or any(ord(c) <= 32 or c in "\\#\x7f" for c in upload_url):
+        raise ValueError("The upload address is invalid.")
+    parsed = urlsplit(upload_url)
+    expected = urlsplit(expected_url)
+    hosts = {"notebook.google.com", "notebooklm.google.com"}
+    if expected.hostname not in hosts:
+        hosts = {expected.hostname}
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname not in hosts
+        or parsed.netloc.lower() not in {parsed.hostname, f"{parsed.hostname}:443"}
+        or parsed.path not in {expected.path.rstrip("/"), expected.path.rstrip("/") + "/"}
+    ):
+        raise ValueError("The upload destination is outside the approved Google endpoint.")
+    query = parse_qsl(parsed.query, keep_blank_values=True)
+    upload_ids = [value for key, value in query if key.lower() == "upload_id"]
+    accounts = [value for key, value in query if key.lower() == "authuser"]
+    if len(upload_ids) != 1 or not upload_ids[0].strip() or accounts not in ([], ["0"]):
+        raise ValueError("Google returned an invalid upload session.")
 
 
 def _drive_file_metadata(metadata: list[Any]) -> list[Any] | None:
@@ -171,6 +351,7 @@ class SourceMixin(BaseClient):
         poll_interval: float = 3.0,
         *,
         allow_transient_error: bool = True,
+        verify_inventory: bool = False,
     ) -> dict[str, Any]:
         """Wait for a source to finish processing.
 
@@ -196,6 +377,7 @@ class SourceMixin(BaseClient):
                 — the CLI's `--wait-timeout` flag defaults to 600s)
             poll_interval: Seconds between status checks (default 3)
             allow_transient_error: Keep polling unknown sources through status 3
+            verify_inventory: Check the notebook ID and require an explicit source status.
 
         Returns:
             The source dict with status='ready'
@@ -206,8 +388,9 @@ class SourceMixin(BaseClient):
         """
         start = time.time()
 
+        lookup_options = {"verify_inventory": True} if verify_inventory else {}
         while time.time() - start < timeout:
-            sources = self.get_notebook_sources_with_types(notebook_id)
+            sources = self.get_notebook_sources_with_types(notebook_id, **lookup_options)
             for src in sources:
                 if src.get("id") == source_id:
                     status = src.get("status")
@@ -272,7 +455,7 @@ class SourceMixin(BaseClient):
         return None
 
     def rename_source(
-        self, notebook_id: str, source_id: str, new_title: str
+        self, notebook_id: str, source_id: str, new_title: str, *, strict: bool = False
     ) -> dict[str, Any] | None:
         """Rename a source in a notebook.
 
@@ -280,12 +463,29 @@ class SourceMixin(BaseClient):
             notebook_id: The notebook containing the source
             source_id: The source UUID to rename
             new_title: The new display title
+            strict: Send one request and check the returned source ID and title.
 
         Returns:
             Dict with source_id and title on success, None on failure
         """
         params = [None, [source_id], [[[new_title]]]]
         path = f"/notebook/{notebook_id}"
+        if strict:
+            with _unconfirmed_source("rename", source_id):
+                result = self._call_rpc(self.RPC_RENAME_SOURCE, params, path, single_attempt=True)
+                if isinstance(result, list) and result:
+                    data = result[0]
+                    if (
+                        isinstance(data, list)
+                        and len(data) >= 2
+                        and isinstance(data[0], list)
+                        and data[0]
+                        and data[0][0] == source_id
+                        and data[1] == new_title
+                    ):
+                        return {"id": source_id, "title": new_title}
+                raise SourceMutationUnconfirmed("rename", source_id)
+
         result = self._call_rpc(self.RPC_RENAME_SOURCE, params, path)
 
         if result and isinstance(result, list) and len(result) > 0:
@@ -337,7 +537,9 @@ class SourceMixin(BaseClient):
         # Response is typically [] on success
         return result is not None
 
-    def get_notebook_sources_with_types(self, notebook_id: str) -> list[dict[str, Any]]:
+    def get_notebook_sources_with_types(
+        self, notebook_id: str, *, verify_inventory: bool = False
+    ) -> list[dict[str, Any]]:
         """Get all sources from a notebook with their type information."""
         notebook_client = cast(_NotebookLookupProtocol, self)
         result = notebook_client.get_notebook(notebook_id)
@@ -347,6 +549,8 @@ class SourceMixin(BaseClient):
         data = result[0] if isinstance(result[0], list) else result
         if len(data) < 3 or not isinstance(data[2], str) or not data[2]:
             raise RPCError("Could not read notebook sources: unexpected notebook response")
+        if verify_inventory and data[2] != notebook_id:
+            raise RPCError("The source inventory belongs to a different notebook.")
         source_entries = data[1]
         # Null is valid for an empty notebook. Field 17 contains notes, not sources.
         if source_entries is not None and not isinstance(source_entries, list):
@@ -412,7 +616,7 @@ class SourceMixin(BaseClient):
                         # 5=preparing. For audio sources (source_type 10)
                         # status 3 is not a hard failure — see
                         # wait_for_source_ready for details.
-                        status = self.SOURCE_STATUS_READY  # Default
+                        status = None if verify_inventory else self.SOURCE_STATUS_READY
                         if len(src) > 3 and isinstance(src[3], list) and len(src[3]) > 1:
                             status = src[3][1] if isinstance(src[3][1], int) else status
 
@@ -440,6 +644,9 @@ class SourceMixin(BaseClient):
         url: str,
         wait: bool = False,
         wait_timeout: float = 120.0,
+        *,
+        strict: bool = False,
+        url_rpc_version: Literal["v1", "v2"] | None = None,
     ) -> dict[str, Any] | None:
         """Add a URL (website or YouTube) as a source to a notebook.
 
@@ -452,11 +659,19 @@ class SourceMixin(BaseClient):
             url: URL to add
             wait: If True, block until source is ready
             wait_timeout: Seconds to wait if wait=True (default 120)
+            url_rpc_version: Select the RPC before a guarded write.
 
         Returns:
             Source dict with id and title, or None on failure
         """
         source_path = f"/notebook/{notebook_id}"
+
+        if strict:
+            with self._state_lock:
+                version = url_rpc_version or self._source_rpc_version
+            sender = self._add_url_source_v2 if version == "v2" else self._add_url_source_v1
+            result = sender(notebook_id, url, source_path, strict=True)
+            return self._confirmed_source(notebook_id, result, wait, wait_timeout)
 
         try:
             # Use cached RPC version if already resolved
@@ -516,7 +731,14 @@ class SourceMixin(BaseClient):
 
         return source_result
 
-    def _add_url_source_v1(self, notebook_id: str, url: str, source_path: str) -> Any:
+    def _add_url_source_v1(
+        self,
+        notebook_id: str,
+        url: str,
+        source_path: str,
+        *,
+        strict: bool = False,
+    ) -> Any:
         """Legacy izAoDd RPC for adding a URL source.
 
         YouTube and regular URLs use different positions in the params array.
@@ -535,11 +757,16 @@ class SourceMixin(BaseClient):
             [1, None, None, None, None, None, None, None, None, None, [1]],
         ]
 
-        return self._call_rpc(
-            self.RPC_ADD_SOURCE, params, path=source_path, timeout=SOURCE_ADD_TIMEOUT
-        )
+        return self._source_write_rpc(self.RPC_ADD_SOURCE, params, source_path, strict=strict)
 
-    def _add_url_source_v2(self, notebook_id: str, url: str, source_path: str) -> Any:
+    def _add_url_source_v2(
+        self,
+        notebook_id: str,
+        url: str,
+        source_path: str,
+        *,
+        strict: bool = False,
+    ) -> Any:
         """New ozz5Z RPC for adding a URL source (issue #121).
 
         Google is rolling out this new endpoint which uses a simplified,
@@ -558,8 +785,36 @@ class SourceMixin(BaseClient):
         ]
         params = [[source_data]]
 
-        return self._call_rpc(
-            self.RPC_ADD_SOURCE_V2, params, path=source_path, timeout=SOURCE_ADD_TIMEOUT
+        return self._source_write_rpc(self.RPC_ADD_SOURCE_V2, params, source_path, strict=strict)
+
+    def _source_write_rpc(self, rpc_id: str, params: list[Any], path: str, *, strict: bool) -> Any:
+        if strict:
+            with _unconfirmed_source("source_add"):
+                return self._call_rpc(
+                    rpc_id, params, path=path, timeout=SOURCE_ADD_TIMEOUT, single_attempt=True
+                )
+        return self._call_rpc(rpc_id, params, path=path, timeout=SOURCE_ADD_TIMEOUT)
+
+    def _confirmed_source(
+        self, notebook_id: str, result: Any, wait: bool, wait_timeout: float
+    ) -> dict[str, Any]:
+        with _unconfirmed_source("source_add"):
+            source = self._parse_source_result(result)
+            if source is None or not self._confirmed_source_id(source["id"]):
+                raise SourceMutationUnconfirmed("source_add")
+        if wait:
+            with _unconfirmed_source("wait_ready", source["id"]):
+                return self.wait_for_source_ready(
+                    notebook_id, source["id"], wait_timeout, verify_inventory=True
+                )
+        return source
+
+    @staticmethod
+    def _confirmed_source_id(source_id: object) -> bool:
+        return (
+            isinstance(source_id, str)
+            and re.fullmatch(r"[A-Za-z0-9_-]{4,256}", source_id) is not None
+            and any(character.isdigit() or character in "_-" for character in source_id)
         )
 
     @staticmethod
@@ -582,6 +837,9 @@ class SourceMixin(BaseClient):
         urls: list[str],
         wait: bool = False,
         wait_timeout: float = 120.0,
+        *,
+        strict: bool = False,
+        url_rpc_version: Literal["v1", "v2"] | None = None,
     ) -> list[dict[str, Any]]:
         """Add multiple URLs as sources to a notebook in a single request.
 
@@ -593,11 +851,36 @@ class SourceMixin(BaseClient):
             urls: List of URLs to add
             wait: If True, block until all sources are ready
             wait_timeout: Seconds to wait per source if wait=True (default 120)
+            url_rpc_version: Select the RPC before a guarded write.
 
         Returns:
             List of source dicts with id and title, or empty list on failure
         """
         source_path = f"/notebook/{notebook_id}"
+
+        if strict:
+            with self._state_lock:
+                version = url_rpc_version or self._source_rpc_version
+            sender = self._add_url_sources_v2 if version == "v2" else self._add_url_sources_v1
+            result = sender(notebook_id, urls, source_path, strict=True)
+            with _unconfirmed_source("source_add"):
+                sources = self._parse_source_results(result)
+                source_ids = [item["id"] for item in sources]
+                if (
+                    len(source_ids) != len(urls)
+                    or any(not self._confirmed_source_id(source_id) for source_id in source_ids)
+                    or len(set(source_ids)) != len(source_ids)
+                ):
+                    raise SourceMutationUnconfirmed("source_add")
+            if wait:
+                with _unconfirmed_source("wait_ready"):
+                    return [
+                        self.wait_for_source_ready(
+                            notebook_id, item["id"], wait_timeout, verify_inventory=True
+                        )
+                        for item in sources
+                    ]
+            return sources
 
         try:
             with self._state_lock:
@@ -643,7 +926,14 @@ class SourceMixin(BaseClient):
 
         return source_results
 
-    def _add_url_sources_v1(self, notebook_id: str, urls: list[str], source_path: str) -> Any:
+    def _add_url_sources_v1(
+        self,
+        notebook_id: str,
+        urls: list[str],
+        source_path: str,
+        *,
+        strict: bool = False,
+    ) -> Any:
         """Legacy izAoDd RPC for adding multiple URL sources."""
         source_data_list = []
         for url in urls:
@@ -661,11 +951,16 @@ class SourceMixin(BaseClient):
             [1, None, None, None, None, None, None, None, None, None, [1]],
         ]
 
-        return self._call_rpc(
-            self.RPC_ADD_SOURCE, params, path=source_path, timeout=SOURCE_ADD_TIMEOUT
-        )
+        return self._source_write_rpc(self.RPC_ADD_SOURCE, params, source_path, strict=strict)
 
-    def _add_url_sources_v2(self, notebook_id: str, urls: list[str], source_path: str) -> Any:
+    def _add_url_sources_v2(
+        self,
+        notebook_id: str,
+        urls: list[str],
+        source_path: str,
+        *,
+        strict: bool = False,
+    ) -> Any:
         """New ozz5Z RPC for adding multiple URL sources (issue #121)."""
         source_data_list = []
         for url in urls:
@@ -678,9 +973,7 @@ class SourceMixin(BaseClient):
 
         params = [source_data_list]
 
-        return self._call_rpc(
-            self.RPC_ADD_SOURCE_V2, params, path=source_path, timeout=SOURCE_ADD_TIMEOUT
-        )
+        return self._source_write_rpc(self.RPC_ADD_SOURCE_V2, params, source_path, strict=strict)
 
     @staticmethod
     def _parse_source_results(result: Any) -> list[dict[str, Any]]:
@@ -703,6 +996,8 @@ class SourceMixin(BaseClient):
         title: str = "Pasted Text",
         wait: bool = False,
         wait_timeout: float = 120.0,
+        *,
+        strict: bool = False,
     ) -> dict[str, Any] | None:
         """Add pasted text as a source to a notebook.
 
@@ -741,8 +1036,8 @@ class SourceMixin(BaseClient):
                 [1, None, None, None, None, None, None, None, None, None, [1]],
             ]
             try:
-                result = self._call_rpc(
-                    self.RPC_ADD_SOURCE, params, path=source_path, timeout=SOURCE_ADD_TIMEOUT
+                result = self._source_write_rpc(
+                    self.RPC_ADD_SOURCE, params, source_path, strict=strict
                 )
                 break
             except httpx.TimeoutException:
@@ -763,6 +1058,9 @@ class SourceMixin(BaseClient):
                     if reconciled:
                         return {"id": reconciled["id"], "title": reconciled.get("title", title)}
                 raise
+
+        if strict:
+            return self._confirmed_source(notebook_id, result, wait, wait_timeout)
 
         source_result = None
         if result and isinstance(result, list) and len(result) > 0:
@@ -788,6 +1086,8 @@ class SourceMixin(BaseClient):
         mime_type: str = "application/vnd.google-apps.document",
         wait: bool = False,
         wait_timeout: float = 120.0,
+        *,
+        strict: bool = False,
     ) -> dict[str, Any] | None:
         """Add a Google Drive document as a source to a notebook.
 
@@ -821,9 +1121,7 @@ class SourceMixin(BaseClient):
         source_path = f"/notebook/{notebook_id}"
 
         try:
-            result = self._call_rpc(
-                self.RPC_ADD_SOURCE, params, path=source_path, timeout=SOURCE_ADD_TIMEOUT
-            )
+            result = self._source_write_rpc(self.RPC_ADD_SOURCE, params, source_path, strict=strict)
         except httpx.TimeoutException:
             return {
                 "status": "timeout",
@@ -839,6 +1137,9 @@ class SourceMixin(BaseClient):
                 if reconciled:
                     return {"id": reconciled["id"], "title": reconciled.get("title", title)}
             raise
+
+        if strict:
+            return self._confirmed_source(notebook_id, result, wait, wait_timeout)
 
         source_result = None
         if result and isinstance(result, list) and len(result) > 0:
@@ -856,7 +1157,9 @@ class SourceMixin(BaseClient):
 
         return source_result
 
-    def _register_file_source(self, notebook_id: str, filename: str) -> str:
+    def _register_file_source(
+        self, notebook_id: str, filename: str, *, strict: bool = False
+    ) -> str:
         """Register a file source intent and get SOURCE_ID.
 
         Step 1 of the resumable upload protocol.
@@ -880,7 +1183,14 @@ class SourceMixin(BaseClient):
         ]
 
         source_path = f"/notebook/{notebook_id}"
-        result = self._call_rpc(self.RPC_ADD_SOURCE_FILE, params, path=source_path, timeout=60.0)
+        options = {"single_attempt": True} if strict else {}
+        result = self._call_rpc(
+            self.RPC_ADD_SOURCE_FILE,
+            params,
+            path=source_path,
+            timeout=60.0,
+            **options,
+        )
 
         # Extract SOURCE_ID from nested response
         def extract_id(data: Any) -> str | None:
@@ -891,11 +1201,34 @@ class SourceMixin(BaseClient):
             return None
 
         if result and isinstance(result, list):
-            source_id = extract_id(result)
+            source_id = (
+                self._guarded_registration_id(result, filename) if strict else extract_id(result)
+            )
             if source_id:
                 return source_id
 
         raise FileUploadError(filename, "Failed to get SOURCE_ID from registration response")
+
+    def _guarded_registration_id(self, result: list[Any], filename: str) -> str | None:
+        """Read the single source ID from the registration response."""
+        match result:
+            case [primary_rows, None, [repeated_rows]]:
+                # Google can return the same source record in two fields.
+                source_ids: set[str] = set()
+                for rows in (primary_rows, repeated_rows):
+                    match rows:
+                        case [[[str() as source_id], name, *_]] if name == filename:
+                            if not self._confirmed_source_id(source_id):
+                                return None
+                            source_ids.add(source_id)
+                        case _:
+                            return None
+                return source_ids.pop() if len(source_ids) == 1 else None
+
+        value: Any = result[1] if len(result) == 2 and result[0] is None else result
+        while isinstance(value, list) and len(value) == 1:
+            value = value[0]
+        return value if self._confirmed_source_id(value) else None
 
     def _start_resumable_upload(
         self,
@@ -903,6 +1236,8 @@ class SourceMixin(BaseClient):
         filename: str,
         file_size: int,
         source_id: str,
+        *,
+        strict: bool = False,
     ) -> str:
         """Start a resumable upload session and get the upload URL.
 
@@ -923,7 +1258,6 @@ class SourceMixin(BaseClient):
         import json
 
         url = f"{self._get_upload_url()}?authuser=0"
-        cookies = self._get_httpx_cookies()
 
         headers = {
             "Accept": "*/*",
@@ -945,22 +1279,32 @@ class SourceMixin(BaseClient):
             ensure_ascii=False,
         )
 
-        with httpx.Client(timeout=60.0, cookies=cookies) as client:
+        with httpx.Client(timeout=60.0, **self._http_cookie_options()) as client:
 
             def _do_request() -> httpx.Response:
-                resp = client.post(url, headers=headers, content=body)
+                options = {"follow_redirects": False} if strict else {}
+                resp = client.post(url, headers=headers, content=body, **options)
                 resp.raise_for_status()
                 return resp
 
-            response = execute_with_retry(_do_request)
+            response = _do_request() if strict else execute_with_retry(_do_request)
 
             upload_url = response.headers.get("x-goog-upload-url")
             if not upload_url:
                 raise FileUploadError(filename, "Failed to get upload URL from response headers")
+            if strict:
+                _check_upload_target(upload_url, self._get_upload_url())
 
             return cast(str, upload_url)
 
-    def _upload_file_streaming(self, upload_url: str, file_path: Path) -> None:
+    def _upload_file_streaming(
+        self,
+        upload_url: str,
+        file_path: Path,
+        *,
+        strict: bool = False,
+        snapshot: BinaryIO | None = None,
+    ) -> None:
         """Stream upload file content to the resumable upload URL.
 
         Step 3 of the resumable upload protocol. Uses streaming to
@@ -973,8 +1317,6 @@ class SourceMixin(BaseClient):
         Raises:
             FileUploadError: If the upload fails
         """
-        cookies = self._get_httpx_cookies()
-
         headers = {
             "Accept": "*/*",
             "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
@@ -987,18 +1329,26 @@ class SourceMixin(BaseClient):
 
         # Generator for streaming file content
         def file_stream() -> Iterator[bytes]:
-            with open(file_path, "rb") as f:
+            with open(file_path, "rb") if snapshot is None else nullcontext(snapshot) as f:
                 while chunk := f.read(65536):  # 64KB chunks
                     yield chunk
 
-        with httpx.Client(timeout=300.0, cookies=cookies) as client:
+        with httpx.Client(timeout=300.0, **self._http_cookie_options()) as client:
 
             def _do_upload() -> httpx.Response:
-                resp = client.post(upload_url, headers=headers, content=file_stream())
+                options = {"follow_redirects": False} if strict else {}
+                resp = client.post(upload_url, headers=headers, content=file_stream(), **options)
                 resp.raise_for_status()
                 return resp
 
-            execute_with_retry(_do_upload)
+            if strict:
+                response = _do_upload()
+                if response.headers.get("x-goog-upload-status", "final").lower() != "final":
+                    raise FileUploadError(
+                        file_path.name, "Google did not confirm file finalization."
+                    )
+            else:
+                execute_with_retry(_do_upload)
 
     def add_file(
         self,
@@ -1006,6 +1356,11 @@ class SourceMixin(BaseClient):
         file_path: str | Path,
         wait: bool = False,
         wait_timeout: float = 120.0,
+        *,
+        strict: bool = False,
+        on_registered: Callable[[str], None] | None = None,
+        expected_sha256: str | None = None,
+        allowed_file_roots: tuple[Path, ...] | None = None,
     ) -> dict[str, Any]:
         """Add a local file as a source using resumable upload.
 
@@ -1025,6 +1380,10 @@ class SourceMixin(BaseClient):
             wait_timeout: Max seconds to wait if wait=True (default 120;
                 audio file uploads typically need a larger value — the
                 CLI's `--wait-timeout` flag defaults to 600s)
+            strict: Send each upload stage at most once.
+            on_registered: In strict mode, store the source ID before upload starts.
+            expected_sha256: In strict mode, check the file contents before registration.
+            allowed_file_roots: Directories from which a guarded upload can read files.
 
         Returns:
             dict with 'id' and 'title' of the created source
@@ -1033,19 +1392,18 @@ class SourceMixin(BaseClient):
             FileValidationError: If file doesn't exist or is invalid
             FileUploadError: If upload fails
         """
-        file_path = Path(file_path).expanduser().resolve()
+        file_path = Path(file_path).expanduser()
+        if not strict:
+            file_path = file_path.resolve()
+            if not file_path.exists():
+                raise FileValidationError(f"File not found: {file_path}")
+            if not file_path.is_file():
+                raise FileValidationError(f"Not a regular file: {file_path}")
 
-        # Validate file
-        if not file_path.exists():
-            raise FileValidationError(f"File not found: {file_path}")
-        if not file_path.is_file():
-            raise FileValidationError(f"Not a regular file: {file_path}")
-
+            file_size = file_path.stat().st_size
+            if file_size == 0:
+                raise FileValidationError(f"File is empty: {file_path}")
         filename = file_path.name
-        file_size = file_path.stat().st_size
-
-        if file_size == 0:
-            raise FileValidationError(f"File is empty: {file_path}")
 
         # Validate local admission eligibility against the provider contract.
         file_extension = file_path.suffix.lower()
@@ -1055,6 +1413,40 @@ class SourceMixin(BaseClient):
                 "Supported types: "
                 f"{', '.join(sorted(constants.SUPPORTED_FILE_EXTENSIONS))}"
             )
+
+        if strict:
+            with _checked_upload(file_path, expected_sha256, allowed_file_roots) as (
+                snapshot,
+                size,
+            ):
+                with _unconfirmed_source("registration"):
+                    source_id = self._register_file_source(notebook_id, filename, strict=True)
+                if on_registered is not None:
+                    # A failed checkpoint must stop the upload before another POST.
+                    try:
+                        on_registered(source_id)
+                    except Exception:
+                        raise SourceMutationUnconfirmed("registration", source_id) from None
+                with _unconfirmed_source("upload_start", source_id):
+                    upload_url = self._start_resumable_upload(
+                        notebook_id, filename, size, source_id, strict=True
+                    )
+                with _unconfirmed_source("upload_finalize", source_id):
+                    self._upload_file_streaming(
+                        upload_url, file_path, strict=True, snapshot=snapshot
+                    )
+            if wait:
+                with _unconfirmed_source("wait_ready", source_id):
+                    return self.wait_for_source_ready(
+                        notebook_id,
+                        source_id,
+                        wait_timeout,
+                        verify_inventory=True,
+                        allow_transient_error=(
+                            file_extension in constants.TRANSIENT_MEDIA_FILE_EXTENSIONS
+                        ),
+                    )
+            return {"id": source_id, "title": filename}
 
         # Step 1: Register source intent → get SOURCE_ID
         source_id = self._register_file_source(notebook_id, filename)

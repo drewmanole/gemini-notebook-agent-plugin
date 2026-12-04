@@ -2,7 +2,7 @@
 
 from ...services import ServiceError, ValidationError
 from ...services import sources as sources_service
-from ._utils import ResultDict, coerce_list, error_result, get_client, logged_tool
+from ._utils import ResultDict, coerce_list, error_result, get_client, logged_tool, unlogged_tool
 
 
 def _normalize_source_validation_error(message: str) -> str:
@@ -12,7 +12,7 @@ def _normalize_source_validation_error(message: str) -> str:
     return message
 
 
-@logged_tool()
+@unlogged_tool()
 def source_add(
     notebook_id: str,
     source_type: str,
@@ -25,6 +25,8 @@ def source_add(
     doc_type: str = "doc",
     wait: bool = False,
     wait_timeout: float = 120.0,
+    operation_id: str | None = None,
+    operation_ids: str | list[str] | None = None,
 ) -> ResultDict:
     """Add a source to a notebook. Unified tool for all source types.
 
@@ -53,6 +55,9 @@ def source_add(
         doc_type: Drive doc type: doc|slides|sheets|pdf (for source_type=drive)
         wait: If True, wait for source processing to complete before returning
         wait_timeout: Max seconds to wait if wait=True (default 120)
+        operation_id: UUID for a single source. Required in the Codex plugin.
+        operation_ids: One UUID for each URL in urls, in the same order.
+            Required for a URL list in the Codex plugin. Keep the IDs to check the receipts.
 
     Example:
         source_add(notebook_id="abc", source_type="url", url="https://example.com")
@@ -62,21 +67,65 @@ def source_add(
         source_add(notebook_id="abc", source_type="file", file_path="/path/to/screenshot.png", wait=True)
     """
     try:
-        client = get_client()
-
         # Coerce list params from MCP clients (may arrive as strings)
         coerced_urls: list[str] | None = coerce_list(urls)
+        protected = sources_service.guarded_plugin()
 
         # Bulk URL add: when urls list is provided
         if coerced_urls and source_type == "url":
+            if operation_id is not None:
+                return error_result("Use operation_ids for a URL list.")
+            identifiers = coerce_list(operation_ids)
+            if (protected or operation_ids is not None) and (
+                identifiers is None or len(identifiers) != len(coerced_urls)
+            ):
+                return error_result("Supply one operation ID for each URL.")
             bulk_result = sources_service.add_sources(
-                client,
+                get_client(),
                 notebook_id,
                 [{"source_type": "url", "url": url_value} for url_value in coerced_urls],
                 wait=wait,
                 wait_timeout=wait_timeout,
+                **({"operation_ids": identifiers} if identifiers is not None else {}),
             )
+            if "receipts" in bulk_result:
+                complete = bulk_result["added_count"] == len(coerced_urls)
+                return {
+                    "status": "success" if complete else "partial",
+                    "ready": complete
+                    and wait
+                    and all(
+                        result.get("processing_status") == "ready"
+                        for result in bulk_result["results"]
+                    ),
+                    **bulk_result,
+                }
             return {"status": "success", "ready": wait, **bulk_result}
+
+        if operation_ids is not None:
+            return error_result("Use operation_ids only with a URL list.")
+        if protected and operation_id is None:
+            return error_result("Supply an operation ID for this source.")
+        client = get_client()
+        if operation_id is not None:
+            receipt, result, ready = sources_service.add_source_recorded(
+                client,
+                notebook_id,
+                source_type,
+                operation_id=operation_id,
+                url=url,
+                text=text,
+                title=title,
+                file_path=file_path,
+                document_id=document_id,
+                doc_type=doc_type,
+                wait=wait,
+                wait_timeout=wait_timeout,
+            )
+            if result is None:
+                message, hint = sources_service.source_operation_message(receipt)
+                return {**error_result(message, hint=hint), "receipt": receipt}
+            return {"status": "success", "ready": ready, **result, "receipt": receipt}
 
         # Single source add (existing behavior)
         single_result = sources_service.add_source(

@@ -23,7 +23,7 @@ def download_artifact(
 
     Unified download tool replacing 9 separate download tools.
     Supports all artifact types: audio, video, report, mind_map, slide_deck,
-    infographic, data_table, file, quiz, flashcards.
+    infographic, data_table, data_table_xlsx, file, quiz, flashcards.
 
     Args:
         notebook_id: Notebook UUID
@@ -34,8 +34,8 @@ def download_artifact(
             - mind_map: Mind Map (JSON)
             - slide_deck: Slide Deck (PDF or PPTX)
             - infographic: Infographic (PNG)
-            - data_table: Data Table (CSV)
-            - data_table_xlsx: Data Table Excel export (XLSX)
+            - data_table: Data Table (CSV, use a .csv path)
+            - data_table_xlsx: Data Table Excel export (XLSX, use a .xlsx path)
             - file: Generic Studio file export
             - quiz: Quiz (json|markdown|html)
             - flashcards: Flashcards (json|markdown|html)

@@ -3,7 +3,7 @@
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, NotRequired
 
 import yaml
 
@@ -15,6 +15,8 @@ from . import sources as sources_service
 from . import studio as studio_service
 from ._compat import TypedDict
 from .errors import ValidationError
+from .source_journal import SourceReceipt
+from .source_workflows import WorkflowSource, prepare_workflow_sources, workflow_source_error
 
 PIPELINES_DIR = "pipelines"
 
@@ -63,6 +65,9 @@ VALID_ACTIONS = {
     "notebook_delete",
 }
 
+_CONFIRMED_WRITES = {"studio_create", "notebook_delete"}
+_OTHER_WRITES = _CONFIRMED_WRITES | {"notebook_create"}
+
 
 class StepResult(TypedDict):
     """Result of a single pipeline step."""
@@ -73,6 +78,7 @@ class StepResult(TypedDict):
     result: Any
     error: str | None
     duration_ms: int
+    receipt: NotRequired[SourceReceipt]
 
 
 class PipelineResult(TypedDict):
@@ -193,11 +199,56 @@ def _execute_step(
         )
 
 
+def _prepare_recorded_steps(
+    client: NotebookLMClient,
+    notebook_id: str,
+    pipeline_name: str,
+    steps: list[tuple[str, dict[str, Any]]],
+    operation_id: str | None,
+    confirm: bool,
+) -> tuple[dict[int, WorkflowSource], bool]:
+    if any(action not in VALID_ACTIONS for action, _ in steps):
+        raise ValidationError("Use actions supported by the pipeline.")
+    if any(action in _CONFIRMED_WRITES for action, _ in steps) and not confirm:
+        raise ValidationError("Confirm the Studio and notebook deletion steps before the run.")
+
+    source_steps = {}
+    for index, (action, params) in enumerate(steps):
+        if action == "source_add":
+            source_type = params.get("type", "url")
+            if source_type not in ("url", "text"):
+                raise ValidationError("Select a URL or text source for the pipeline.")
+            source_steps[index] = (
+                notebook_id,
+                {"source_type": source_type, source_type: params.get(source_type, "")},
+            )
+    if not source_steps:
+        if operation_id is not None:
+            raise ValidationError("Use a pipeline operation ID only for source writes.")
+        return {}, False
+
+    first_source = next(iter(source_steps))
+    if any(action in _OTHER_WRITES for action, _ in steps[:first_source]):
+        raise ValidationError("Put notebook and Studio writes after the first source write.")
+    writes = prepare_workflow_sources(
+        client,
+        operation_id,
+        {"action": "pipeline_run", "pipeline_name": pipeline_name, "steps": steps},
+        list(source_steps.values()),
+    )
+    return dict(zip(source_steps, writes, strict=True)), any(
+        action in _OTHER_WRITES for action, _ in steps
+    )
+
+
 def pipeline_run(
     client: NotebookLMClient,
     notebook_id: str,
     pipeline_name: str,
     variables: dict[str, str] | None = None,
+    *,
+    operation_id: str | None = None,
+    confirm: bool = False,
 ) -> PipelineResult:
     """Execute a pipeline by name.
 
@@ -206,6 +257,8 @@ def pipeline_run(
         notebook_id: Target notebook UUID
         pipeline_name: Pipeline name (builtin or user-defined)
         variables: Variable substitutions (e.g. {"INPUT_URL": "https://..."})
+        operation_id: UUID for a recorded source run.
+        confirm: Approval for Studio and notebook deletion steps in the protected plugin.
 
     Returns:
         PipelineResult with per-step results
@@ -223,46 +276,57 @@ def pipeline_run(
             user_message=f"Pipeline '{pipeline_name}' not found. Use pipeline_list to see available pipelines.",
         )
 
-    steps = pipeline_def.get("steps", [])
-    if not steps:
+    definition = pipeline_def.get("steps", [])
+    if not definition:
         raise ValidationError(
             f"Pipeline '{pipeline_name}' has no steps.",
             user_message=f"Pipeline '{pipeline_name}' is empty.",
         )
 
+    steps = [
+        (step.get("action", ""), _substitute_vars(step.get("params", {}), variables))
+        for step in definition
+    ]
+    writes: dict[int, WorkflowSource] = {}
+    stop_other_writes_on_replay = False
+    if operation_id is not None or sources_service.guarded_plugin():
+        writes, stop_other_writes_on_replay = _prepare_recorded_steps(
+            client, notebook_id, pipeline_name, steps, operation_id, confirm
+        )
+    first_source = next(iter(writes), None)
+
     step_results: list[StepResult] = []
     total_start = time.monotonic()
 
-    for i, step in enumerate(steps):
-        action = step.get("action", "")
-        params = _substitute_vars(step.get("params", {}), variables)
-
+    for i, (action, params) in enumerate(steps):
         step_start = time.monotonic()
+        step: StepResult = {
+            "step": i + 1,
+            "action": action,
+            "success": False,
+            "result": None,
+            "error": None,
+            "duration_ms": 0,
+        }
         try:
-            result = _execute_step(client, notebook_id, action, params)
-            duration = int((time.monotonic() - step_start) * 1000)
-            step_results.append(
-                {
-                    "step": i + 1,
-                    "action": action,
-                    "success": True,
-                    "result": result,
-                    "error": None,
-                    "duration_ms": duration,
-                }
-            )
+            if write := writes.get(i):
+                saved, result, sent = write.send(client)
+                step["receipt"] = saved
+                step["result"] = result
+                if saved["outcome"] != "ok":
+                    step["error"] = workflow_source_error(saved)
+                elif i == first_source and stop_other_writes_on_replay and not sent:
+                    step["error"] = (
+                        "This run already has a source receipt. Check later writes before you start them again."
+                    )
+            else:
+                step["result"] = _execute_step(client, notebook_id, action, params)
         except Exception as e:
-            duration = int((time.monotonic() - step_start) * 1000)
-            step_results.append(
-                {
-                    "step": i + 1,
-                    "action": action,
-                    "success": False,
-                    "result": None,
-                    "error": str(e),
-                    "duration_ms": duration,
-                }
-            )
+            step["error"] = str(e)
+        step["success"] = step["error"] is None
+        step["duration_ms"] = int((time.monotonic() - step_start) * 1000)
+        step_results.append(step)
+        if not step["success"]:
             # Stop on failure (sequential pipeline)
             break
 

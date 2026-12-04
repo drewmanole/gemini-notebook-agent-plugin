@@ -474,6 +474,7 @@ class BaseClient:
         auth_revision: str | None = None,
         is_env_auth: bool | None = None,
         rpc_transport: str | None = None,
+        expected_account: str | None = None,
     ):
         """
         Initialize the base client.
@@ -503,6 +504,7 @@ class BaseClient:
         self._profile_name = profile_name
         self._auth_revision = auth_revision
         self._rpc_transport = rpc_transport
+        self._expected_account = expected_account
         if is_env_auth is None:
             self._is_env_auth = bool(os.environ.get("NOTEBOOKLM_COOKIES") and profile_name is None)
         else:
@@ -531,6 +533,7 @@ class BaseClient:
             "NOTEBOOKLM_CONVERSATION_MAX_CHARS_PER_TURN", default=100_000
         )
         self._conversation_cache: OrderedDict[str, list[ConversationTurn]] = OrderedDict()
+        self._conversation_notebooks: dict[str, str] = {}
 
         # Request counter for _reqid parameter (required for query endpoint)
         self._reqid_counter = random.randint(100000, 999999)
@@ -546,7 +549,7 @@ class BaseClient:
         # Lock for thread-safe access to mutable instance state.
         # FastMCP dispatches sync tool functions into a thread pool, so
         # concurrent MCP tool calls share this singleton client instance.
-        # The lock protects: _client, _reqid_counter, _conversation_cache,
+        # The lock protects: _client, _reqid_counter, the conversation cache,
         # _source_rpc_version, csrf_token, _session_id, cookies.
         # It is never held during network I/O.
         self._state_lock = threading.Lock()
@@ -647,6 +650,15 @@ class BaseClient:
         simple_cookies = flatten_cookies(self.cookies)
         return "; ".join(f"{k}={v}" for k, v in simple_cookies.items())
 
+    def _http_cookie_options(self, *, asynchronous: bool = False) -> dict[str, Any]:
+        """Apply the protected account cookie rules to HTTP clients."""
+        if not getattr(self, "_expected_account", None):
+            return {"cookies": self._get_httpx_cookies()}
+
+        from .codex_auth import cookie_client_options, make_cookie_jar
+
+        return cookie_client_options(make_cookie_jar(self.cookies), asynchronous=asynchronous)
+
     # =========================================================================
     # HTTP Client Management
     # =========================================================================
@@ -659,11 +671,8 @@ class BaseClient:
             # Double-checked locking: re-check inside lock
             if self._client is not None:
                 return self._client
-            # Use cookies object directly
-            cookies = self._get_httpx_cookies()
-
             client = httpx.Client(
-                cookies=cookies,
+                **self._http_cookie_options(),
                 headers={
                     "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
                     "Origin": self._get_base_url(),
@@ -683,10 +692,8 @@ class BaseClient:
 
     def _get_async_client(self) -> httpx.AsyncClient:
         """Get an async client for streaming operations."""
-        cookies = self._get_httpx_cookies()
-
         client = httpx.AsyncClient(
-            cookies=cookies,
+            **self._http_cookie_options(asynchronous=True),
             headers={
                 "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
                 "Origin": self._get_base_url(),
@@ -1003,6 +1010,7 @@ class BaseClient:
         _server_retry: int = 0,
         *,
         retry_server_errors: bool = True,
+        single_attempt: bool = False,
     ) -> Any:
         """Execute an RPC call and return the extracted result.
 
@@ -1014,9 +1022,14 @@ class BaseClient:
         Ambiguous server responses are replayed only for explicitly allowlisted
         read-only RPCs; mutation and unknown RPC IDs fail closed even when
         retry_server_errors=True. Connection-not-established retries remain safe.
+
+        Use single_attempt for a journaled write. It sends one direct HTTP
+        request and leaves recovery to the caller.
         """
-        retry_server_errors = retry_server_errors and rpc_id in _REPLAY_SAFE_READ_RPCS
-        if self._cdp_rpc_transport_enabled():
+        retry_server_errors = (
+            retry_server_errors and not single_attempt and rpc_id in _REPLAY_SAFE_READ_RPCS
+        )
+        if not single_attempt and self._cdp_rpc_transport_enabled():
             return self._call_rpc_via_cdp(
                 rpc_id,
                 params,
@@ -1041,10 +1054,12 @@ class BaseClient:
             )
 
         try:
+            options: dict[str, Any] = {}
             if timeout:
-                response = client.post(url, content=body, timeout=timeout)
-            else:
-                response = client.post(url, content=body)
+                options["timeout"] = timeout
+            if single_attempt:
+                options["follow_redirects"] = False
+            response = client.post(url, content=body, **options)
 
             # Preserve status and size for diagnosis, never authenticated body.
             if logger.isEnabledFor(logging.DEBUG):
@@ -1066,6 +1081,8 @@ class BaseClient:
             return result
 
         except httpx.HTTPStatusError as e:
+            if single_attempt:
+                raise
             # Retry on transient server errors (5xx, 429) with exponential backoff.
             # Rate limits have a separate ceiling so external schedulers can own
             # retry policy without disabling safe connection or 5xx retries.
@@ -1109,6 +1126,8 @@ class BaseClient:
             pass
 
         except RETRYABLE_CONNECT_ERRORS as e:
+            if single_attempt:
+                raise
             # Connection never established → the server never received the
             # request, so retrying is always safe (even for mutating RPCs).
             # Read/write timeouts are intentionally excluded; see
@@ -1167,6 +1186,8 @@ class BaseClient:
             raise
 
         except AuthenticationError:
+            if single_attempt:
+                raise
             # RPC Error 16 - fall through to auth recovery below
             pass
 
@@ -1256,6 +1277,20 @@ class BaseClient:
         Raises:
             ValueError: If cookies are expired (redirected to login) or tokens not found
         """
+        if account := getattr(self, "_expected_account", None):
+            from .codex_auth import load_verified_account
+
+            result = load_verified_account(self._profile_name, expected_email=account)
+            with self._state_lock:
+                self.cookies = result.cookies
+                self._auth_revision = result.revision
+                self.csrf_token = result.csrf_token
+                self._session_id = result.session_id
+                self._bl = result.build_label
+                self._base_host = result.base_host
+                self._client = None
+            return
+
         # Use httpx.Cookies for proper domain filtering
         cookies = self._get_httpx_cookies()
 
@@ -1434,7 +1469,7 @@ class BaseClient:
 
         Returns True if new valid tokens were obtained, False otherwise.
         """
-        if self._is_env_auth:
+        if self._is_env_auth or getattr(self, "_expected_account", None):
             return False
 
         from .auth import load_cached_tokens

@@ -1,14 +1,22 @@
 # Gemini Notebook (formerly Google NotebookLM) MCP - Comprehensive Test Plan
 
-**Purpose:** Verify all **55 MCP tools** work correctly.
+**Purpose:** Verify all **59 MCP tools** work correctly.
 
 **Version:** 2.7 (Updated 2026-09-27 - synchronized current MCP surface)
 
 **Changes from v2.6:**
-- Current tool count: 55 tools — adds `chat_delete` with an explicit confirmation gate.
+- Current tool count is 59. The source catalogue and journal add five tools.
 
 **Historical changes from v2.1:**
 - The test plan previously covered 39 tools, including consolidated notes, labels, async query, batch, pipeline, tags, and server_info.
+
+### Codex plugin source operations
+
+1. Sign in with the Automation account in Firefox. Check that the MCP server starts with Protected Mode. Call `refresh_auth`, restart Codex, and list the sources in a test notebook.
+2. Put a test PDF in an allowed directory. Compare the test notebook with a catalogue, then add a URL, text, and the PDF with separate operation IDs. Check the receipts and confirm the source IDs and processing status.
+3. Call `source_add` with a URL list and one fixed operation ID per URL. Repeat the call. Check that the saved receipts are the same and that the number of sources does not increase.
+4. Select a file outside the allowed directories. Check that the import returns a local error before it sends a source request. Use the isolated transport tests to check lost responses during registration and finalization.
+5. Download a completed Studio artifact. Open the file and check its content.
 
 **Historical changes from v1:**
 - Tools were consolidated from 45+ to 29 (-36%) before the current 43-tool surface.

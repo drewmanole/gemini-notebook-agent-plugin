@@ -1,13 +1,18 @@
 """Profile tool - list saved Google accounts and choose which one this MCP server uses."""
 
+import os
+
 from ...services import ServiceError
 from ...services import profiles as profile_service
+from ...utils.config import CODEX_PLUGIN_PROFILE_ENV
 from ._utils import ResultDict, error_result, logged_tool
 
 
 @logged_tool()
 def profile(action: str = "list", name: str = "", make_default: bool = False) -> ResultDict:
     """List saved Google accounts (profiles) and choose which one to use.
+
+    The plugin uses the protected profile that you set up during sign-in.
 
     Args:
         action: list (default) | status | switch
@@ -21,6 +26,10 @@ def profile(action: str = "list", name: str = "", make_default: bool = False) ->
             alone. True ALSO makes it the saved default for the CLI and every future
             session - only when the user explicitly asks to change their default account.
     """
+    plugin_profile = os.environ.get(CODEX_PLUGIN_PROFILE_ENV)
+    if plugin_profile and (action == "switch" or (name and name != plugin_profile)):
+        return error_result("The plugin uses only its protected profile.")
+
     try:
         if action == "list":
             return {

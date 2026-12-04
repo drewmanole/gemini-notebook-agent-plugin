@@ -1,0 +1,8 @@
+schema_version: 1
+version: "2026.12.3-beta"
+skill-dependencies: []
+sources:
+  - kind: "repository"
+    url: "https://github.com/jacob-bd/gemini-notebook-mcp-cli/blob/8f33b8e646f3bd65b00d4ebb48fdfa5a85a8bf41/src/notebooklm_tools/mcp/tools/sources.py"
+    revision: "git:8f33b8e646f3bd65b00d4ebb48fdfa5a85a8bf41"
+    used_for: "Used the source lookup and add tool arguments in the inspection and import steps."

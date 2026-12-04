@@ -48,6 +48,13 @@ from .sharing import (
     notebook_share_status,
 )
 from .smart_select import tag
+from .source_catalogue import (
+    library_compare,
+    library_import,
+    operations_get,
+    operations_list,
+    operations_reconcile,
+)
 from .sources import (
     source_add,
     source_delete,
@@ -96,6 +103,11 @@ __all__ = [
     "source_describe",
     "source_get_content",
     "source_rename",
+    "library_compare",
+    "library_import",
+    "operations_get",
+    "operations_list",
+    "operations_reconcile",
     # Sharing (4)
     "notebook_share_status",
     "notebook_share_public",

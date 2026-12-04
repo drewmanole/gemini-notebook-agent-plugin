@@ -655,3 +655,173 @@ def test_terminate_firefox_process_reaps_after_kill():
     proc.terminate.assert_called_once()
     proc.kill.assert_called_once()
     assert proc.wait.call_count == 2
+
+
+def test_firefox_cookie_backup_stops_at_deadline(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import pytest
+
+    from notebooklm_tools.utils import firefox
+
+    (tmp_path / "cookies.sqlite").touch()
+    source, snapshot = Mock(), Mock()
+    clock = SimpleNamespace(now=1.0)
+    monkeypatch.setattr(firefox, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    connect = Mock(side_effect=[source, snapshot])
+    monkeypatch.setattr(firefox.sqlite3, "connect", connect)
+
+    def locked_backup(_snapshot, *, pages, progress, sleep):
+        assert pages > 0
+        assert 0 < sleep <= 0.05
+        clock.now = 1.25
+        progress(firefox.sqlite3.SQLITE_BUSY, 0, 0)
+
+    source.backup.side_effect = locked_backup
+    with pytest.raises(TimeoutError, match="profile read timed out"):
+        firefox.read_google_cookies(tmp_path, deadline=1.25)
+
+    assert connect.call_args_list[0].kwargs["timeout"] == 0.25
+    source.close.assert_called_once()
+    snapshot.close.assert_called_once()
+    snapshot.execute.assert_not_called()
+
+
+def test_firefox_locked_snapshot_reads_cookie_from_wal_and_cleans_up(tmp_path, monkeypatch):
+    import os
+    import sqlite3
+    import stat
+    import time
+    from contextlib import closing
+
+    import pytest
+
+    from notebooklm_tools.utils import firefox
+
+    database = tmp_path / "cookies.sqlite"
+    wal = tmp_path / "cookies.sqlite-wal"
+    copy = firefox._copy_cookie_file
+    copied_files = []
+    change_after_copy = False
+
+    def inspect_copy(source, destination, expected, deadline):
+        result = copy(source, destination, expected, deadline)
+        assert result
+        if os.name == "posix":
+            assert stat.S_IMODE(destination.parent.stat().st_mode) == 0o700
+            assert stat.S_IMODE(destination.stat().st_mode) == 0o600
+        copied_files.append(destination.name)
+        if change_after_copy and source == wal:
+            info = wal.stat()
+            os.utime(wal, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+        return result
+
+    monkeypatch.setattr(firefox, "_copy_cookie_file", inspect_copy)
+    with closing(sqlite3.connect(database)) as writer:
+        writer.execute(
+            "CREATE TABLE moz_cookies ("
+            "name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER, isSecure INTEGER, isHttpOnly INTEGER"
+            ")"
+        )
+        writer.commit()
+        writer.execute("PRAGMA locking_mode = EXCLUSIVE")
+        assert writer.execute("PRAGMA journal_mode = WAL").fetchone()[0] == "wal"
+        writer.execute("PRAGMA wal_autocheckpoint = 0")
+        writer.execute(
+            "INSERT INTO moz_cookies VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("SID", "synthetic-wal-cookie", ".google.com", "/", 9999999999, 1, 1),
+        )
+        writer.commit()
+        assert wal.is_file()
+        with (
+            closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True, timeout=0)) as live,
+            pytest.raises(sqlite3.OperationalError, match="locked"),
+        ):
+            live.execute("SELECT value FROM moz_cookies").fetchall()
+
+        cookies = firefox.read_google_cookies(
+            tmp_path, deadline=time.monotonic() + 2, allow_locked_snapshot=True
+        )
+        assert [row["value"] for row in cookies] == ["synthetic-wal-cookie"]
+        assert copied_files == [database.name, wal.name]
+        assert not list(tmp_path.glob(".cookie-snapshot-*"))
+
+        change_after_copy = True
+        assert (
+            firefox.read_google_cookies(
+                tmp_path, deadline=time.monotonic() + 2, allow_locked_snapshot=True
+            )
+            == []
+        )
+        assert not list(tmp_path.glob(".cookie-snapshot-*"))
+
+
+def test_open_firefox_profile_closes_owned_process_on_error(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    import pytest
+
+    from notebooklm_tools.utils import firefox
+
+    process = Mock()
+    process.poll.side_effect = [None, 0]
+    launch = Mock(return_value=process)
+    terminate = Mock()
+    executable = tmp_path / "firefox"
+    profile = tmp_path / "profile"
+    resolve = Mock(return_value=str(executable))
+    monkeypatch.setattr(firefox, "_resolve_firefox_executable", resolve)
+    monkeypatch.setattr(firefox, "_launch_firefox", launch)
+    monkeypatch.setattr(firefox, "_terminate_process", terminate)
+
+    with (
+        pytest.raises(RuntimeError, match="Account check failed"),
+        firefox.open_firefox_profile(profile, executable) as running,
+    ):
+        assert running is process
+        terminate.assert_not_called()
+        raise RuntimeError("Account check failed")
+
+    resolve.assert_called_once_with(executable)
+    launch.assert_called_once_with(str(executable), profile)
+    terminate.assert_called_once_with(process)
+
+
+def test_open_firefox_profile_does_not_terminate_exited_process(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from notebooklm_tools.utils import firefox
+
+    process = Mock()
+    process.poll.return_value = 0
+    terminate = Mock()
+    monkeypatch.setattr(firefox, "ensure_firefox_available", lambda: "/usr/bin/firefox")
+    monkeypatch.setattr(firefox, "_launch_firefox", Mock(return_value=process))
+    monkeypatch.setattr(firefox, "_terminate_process", terminate)
+
+    with firefox.open_firefox_profile(tmp_path) as running:
+        assert running is process
+
+    terminate.assert_not_called()
+
+
+def test_open_firefox_profile_reports_cleanup_failure(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    import pytest
+
+    from notebooklm_tools.core.exceptions import AuthenticationError
+    from notebooklm_tools.utils import firefox
+
+    process = Mock()
+    process.poll.return_value = None
+    monkeypatch.setattr(firefox, "ensure_firefox_available", lambda: "/usr/bin/firefox")
+    monkeypatch.setattr(firefox, "_launch_firefox", Mock(return_value=process))
+    monkeypatch.setattr(firefox, "_terminate_process", Mock())
+
+    with (
+        pytest.raises(AuthenticationError, match="Could not stop the Firefox process"),
+        firefox.open_firefox_profile(tmp_path),
+    ):
+        pass
